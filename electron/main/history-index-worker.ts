@@ -1,10 +1,9 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import type { HistoryIndexProgress, HistoryIndexRequest, HistoryIndexResult } from '../../shared/types';
 import { isCompressedBucketBlob, iterateBucketEntries, packBucketBlob, unpackBucketBlob } from './history-bucket-codec';
-import { HISTORY_DB_FILE_RE, normalizeSearchText, sanitizeConnectionId } from './history-query-common';
+import { collectDayFiles as collectHistoryFiles, dayEndTsFromKey, normalizeSearchText } from './history-query-common';
 import { ensureHistoryIndexSchema, getHistoryFtsLayout, getIndexMeta, rebuildHistoryTopicStats, setIndexMeta } from './history-index-schema';
 
 const port = parentPort;
@@ -12,24 +11,15 @@ const port = parentPort;
 interface IndexWorkerData {
     req: HistoryIndexRequest;
     logRoot: string;
+    closedBefore?: number;
 }
 
-const { req, logRoot } = workerData as IndexWorkerData;
+const { req, logRoot, closedBefore } = workerData as IndexWorkerData;
 
 function collectDayFiles(): { path: string; san: string; dk: string }[] {
-    if (!fs.existsSync(logRoot)) return [];
-    const sanFilter = req.connectionId ? sanitizeConnectionId(req.connectionId) : null;
-    const dirs = fs.readdirSync(logRoot, { withFileTypes: true })
-        .filter((d) => d.isDirectory() && (!sanFilter || d.name === sanFilter));
-    const files: { path: string; san: string; dk: string }[] = [];
-    for (const d of dirs) {
-        const dir = path.join(logRoot, d.name);
-        for (const file of fs.readdirSync(dir).filter((f) => HISTORY_DB_FILE_RE.test(f))) {
-            files.push({ path: path.join(dir, file), san: d.name, dk: file.replace('.db', '') });
-        }
-    }
-    files.sort((a, b) => a.san.localeCompare(b.san) || a.dk.localeCompare(b.dk));
-    return files;
+    // 在线任务避免改动活动分片。离线维护直接启动 Worker 时可包含所有文件。
+    return collectHistoryFiles(logRoot, { connectionId: req.connectionId, order: 'asc' })
+        .filter((file) => closedBefore == null || dayEndTsFromKey(file.dk) < closedBefore);
 }
 
 function sendProgress(progress: HistoryIndexProgress): void {
@@ -42,7 +32,7 @@ function calcPercent(processedFiles: number, totalFiles: number): number {
 }
 
 function buildFileIndex(file: { path: string; san: string }, progress: HistoryIndexProgress): { buckets: number; messages: number; fts5Enabled: boolean } {
-    const db = new Database(file.path);
+    const db = new Database(file.path, { fileMustExist: true });
     let processedBuckets = 0;
     let processedMessages = 0;
     let fts5Enabled = false;
@@ -51,7 +41,12 @@ function buildFileIndex(file: { path: string; san: string }, progress: HistoryIn
         db.pragma('journal_mode = WAL');
         db.pragma('synchronous = NORMAL');
         db.pragma('temp_store = MEMORY');
-        const ftsTokenizer = ensureHistoryIndexSchema(db, { rebuild: true });
+        const ftsTokenizer = db.transaction(() => {
+            const tokenizer = ensureHistoryIndexSchema(db, { rebuild: true });
+            setIndexMeta(db, 'index_complete', '0');
+            setIndexMeta(db, 'fts_index_complete', '0');
+            return tokenizer;
+        })();
         fts5Enabled = ftsTokenizer !== 'none';
         const ftsLayout = getHistoryFtsLayout(db);
         let compressedBuckets = 0;
@@ -87,7 +82,7 @@ function buildFileIndex(file: { path: string; san: string }, progress: HistoryIn
                  ORDER BY bucket_ts ASC, topic ASC
                  LIMIT ?`
             );
-            const updateBucketStmt = db.prepare('UPDATE buckets SET blob = ?, bytes = ? WHERE bucket_ts = ? AND topic = ?');
+            const updateBucketStmt = db.prepare('UPDATE buckets SET blob = ?, bytes = ? WHERE bucket_ts = ? AND topic = ? AND blob = ?');
             const writeRows = db.transaction((rows: { bucket_ts: number; topic: string; blob: Buffer }[]) => {
                 for (const row of rows) {
                     const entries = iterateBucketEntries(row.blob, row.bucket_ts);
@@ -97,7 +92,9 @@ function buildFileIndex(file: { path: string; san: string }, progress: HistoryIn
                         rawBucketBytes += raw.length;
                         storedBucketBytes += packed.length;
                         if (isCompressedBucketBlob(packed)) {
-                            updateBucketStmt.run(packed, packed.length, row.bucket_ts, row.topic);
+                            // 延迟到达的消息可能刚刚追加到旧桶，禁止用读取时的旧快照覆盖。
+                            const updated = updateBucketStmt.run(packed, packed.length, row.bucket_ts, row.topic, row.blob);
+                            if (!updated.changes) throw new Error('重建期间原始桶发生变化，请重试');
                             compressedBuckets++;
                         }
                     }
@@ -148,14 +145,16 @@ function buildFileIndex(file: { path: string; san: string }, progress: HistoryIn
             setIndexMeta(db, 'compressed_bucket_count', compressedBuckets);
             setIndexMeta(db, 'compression_raw_bytes', rawBucketBytes);
             setIndexMeta(db, 'compression_stored_bytes', storedBucketBytes);
-            if (getIndexMeta(db, 'index_dirty_at') === '0') {
+            const completed = db.transaction(() => {
+                if (getIndexMeta(db, 'index_dirty_at') !== '0') return false;
                 rebuildHistoryTopicStats(db);
                 setIndexMeta(db, 'index_complete', '1');
-                return { buckets: processedBuckets, messages: processedMessages, fts5Enabled };
-            }
+                return true;
+            }).immediate();
+            if (completed) return { buckets: processedBuckets, messages: processedMessages, fts5Enabled };
         }
 
-        return { buckets: processedBuckets, messages: processedMessages, fts5Enabled };
+        throw new Error('分片仍在写入，索引保持未完成状态');
     } finally {
         db.close();
     }

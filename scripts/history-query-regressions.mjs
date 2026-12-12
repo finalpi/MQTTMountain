@@ -13,6 +13,7 @@ const ts = require('typescript');
 const workerPath = path.resolve('dist-electron/main/history-query-worker.js');
 const workerSources = [
   'electron/main/history-query-worker.ts',
+  'packages/mqttmountain-mcp/bin/history-cursor.js',
   'electron/main/history-query-common.ts',
   'electron/main/log-root-safety.ts',
   'electron/main/history-bucket-codec.ts',
@@ -279,6 +280,23 @@ async function main() {
       'v6 topic-only keyword'
     );
 
+    for (const mode of ['complete', 'incomplete', 'missing']) {
+      const sameMs = path.join(tempRoot, 'tie-' + mode);
+      const messages = [
+        { topic: 'z', payload: 'first', time: base + 3 },
+        { topic: 'a', payload: 'second', time: base + 990 },
+        { topic: 'a', payload: 'third', time: base + 990 }
+      ];
+      buildDb(path.join(sameMs, 'conn', fileKey + '.db'), messages, mode);
+      for (const order of ['asc', 'desc']) {
+        const expected = order === 'asc' ? messages : messages.slice().reverse();
+        for (let offset = 0; offset < messages.length; offset++) {
+          assertRows(await runWorker(sameMs, { order, offset, limit: 1 }, true),
+            [{ connectionId: 'conn', ...expected[offset] }], mode + ' 同毫秒稳定翻页');
+        }
+      }
+    }
+    console.log('✓ 索引和原始桶的同秒跨主题与同毫秒稳定翻页');
     for (const mode of ['incomplete', 'missing']) {
       const fallbackRoot = path.join(tempRoot, mode);
       const messages = [

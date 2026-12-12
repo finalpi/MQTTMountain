@@ -111,6 +111,13 @@ function tryFormat(): void {
 }
 
 function openPayloadViewer(): void {
+    const original = conn.selectedId;
+    const epoch = draftEpoch;
+    function validateDraft(): boolean {
+        if (original === conn.selectedId && epoch === draftEpoch) return true;
+        toast.warning('连接或模板目标已变化，请重新打开编辑器');
+        return false;
+    }
     formatViewer.open({
         topic: topic.value.trim() || '待发送消息',
         time: Date.now(),
@@ -120,8 +127,8 @@ function openPayloadViewer(): void {
         publishable: true,
         connectionId: conn.selectedId,
         history: historyList.value.slice(0, 30),
-        onApply: applyPayloadDraft,
-        onPublish: publishPayloadDraft
+        onApply: draft => { if (validateDraft()) applyPayloadDraft(draft); },
+        onPublish: async draft => { if (validateDraft()) await publishPayloadDraft(draft); }
     });
 }
 
@@ -176,8 +183,10 @@ async function publishMessage(draft?: PayloadDraft): Promise<void> {
             return;
         }
         sent = true;
-        topic.value = nextTopic;
-        payload.value = nextPayload;
+        if (conn.selectedId === c.id && senderGeneration === senderGenerationAtPublish) {
+            topic.value = nextTopic;
+            payload.value = nextPayload;
+        }
         const item = { topic: nextTopic, payload: nextPayload, qos: request.qos, retain: request.retain, time: startedAt };
         msg.pushPublishHistory(c.id, item);
         if (
@@ -189,8 +198,9 @@ async function publishMessage(draft?: PayloadDraft): Promise<void> {
             formatViewer.markPublished({ connectionId: c.id, sinceTime: item.time });
         }
         // 发送成功后把当前 sender 的参数值记入历史，下次可下拉选择
-        if (sender?.params) {
+        if (sender?.params && conn.selectedId === c.id && senderGeneration === senderGenerationAtPublish) {
             for (const pr of sender.params) {
+                if (isDevicePosition(sender, pr.key)) continue;
                 const value = rememberedParams[pr.key];
                 paramMem.remember(pr.key, value);
                 for (const key of pr.suggestionKeys ?? []) {
@@ -245,6 +255,7 @@ const senderGroups = computed(() => {
     return [...map.entries()].map(([name, items]) => ({ name, items }));
 });
 
+const autoFilledKeys = new Set<string>();
 const paramValues = ref<Record<string, string>>({});
 const paramSuggestionCache = ref<Record<string, string[]>>({});
 const activeSender = ref<(SenderDefinition & { pluginId: string; pluginName: string }) | null>(null);
@@ -256,6 +267,7 @@ function resolveSuggestionKey(key: string): string {
 }
 
 function suggestionListFor(paramKey: string, suggestionKeys: string[] = []): string[] {
+    if (activeSender.value && isDevicePosition(activeSender.value, paramKey)) return [];
     const values = new Set<string>();
     const addAll = (items: Array<string | undefined>): void => {
         for (const item of items) {
@@ -263,14 +275,12 @@ function suggestionListFor(paramKey: string, suggestionKeys: string[] = []): str
         }
     };
 
-    let hasResolvedSuggestionKey = false;
     for (const key of suggestionKeys) {
         const resolved = resolveSuggestionKey(key);
-        if (resolved.includes('{')) continue;
-        hasResolvedSuggestionKey = true;
+        if (resolved.includes('{') || resolved.endsWith(':')) continue;
         addAll(paramMem.suggestionsFor(resolved));
     }
-    if (!suggestionKeys.length || !hasResolvedSuggestionKey) addAll(paramMem.suggestionsFor(paramKey));
+    if (!suggestionKeys.length) addAll(paramMem.suggestionsFor(paramKey));
 
     return [...values];
 }
@@ -364,7 +374,18 @@ function syncTemplateOutput(s: SenderDefinition, overwrite = true): void {
     lastTemplatePayload.value = nextPayload;
 }
 
+let draftEpoch = 0;
+function isDevicePosition(sender: SenderDefinition, key: string): boolean {
+    return /^(?:target_)?(?:latitude|longitude|height)$/.test(key)
+        && !!sender.params?.some(p => p.actions?.some(a => a.id === 'airportPositionPlus30'));
+}
+function isDeviceKey(key: string): boolean {
+    return /^(?:sn|gateway|airportSn|droneSn|gatewaySn|deviceSn)$/i.test(key);
+}
+
 function pickSender(key: string): void {
+    draftEpoch++;
+    autoFilledKeys.clear();
     paramActionSeq++;
     senderGeneration++;
     const s = plugins.allSenders.find((item) => senderKey(item) === key);
@@ -379,9 +400,11 @@ function pickSender(key: string): void {
     paramSuggestionCache.value = {};
     for (const pr of s.params ?? []) {
         // 优先用记忆里最近一次的值，其次用插件声明的 default
-        const suggestions = suggestionListFor(pr.key, pr.suggestionKeys ?? []);
+        const suggestions = isDevicePosition(s, pr.key) ? [] : suggestionListFor(pr.key, pr.suggestionKeys ?? []);
         paramSuggestionCache.value[pr.key] = suggestions;
-        const memo = suggestions[0];
+        // 设备目标由用户显式选定，不因其他设备刚好上报而自动改投。
+        const needsTarget = pr.suggestionKeys?.some(key => resolveSuggestionKey(key).includes('{'));
+        const memo = isDeviceKey(pr.key) || needsTarget ? undefined : suggestions[0];
         const initial = memo != null && memo !== '' ? memo : String(pr.default ?? '');
         paramValues.value[pr.key] = initial;
     }
@@ -398,10 +421,10 @@ function refreshParamSuggestions(changedKey?: string): void {
         const suggestions = stableSuggestionList(previousSuggestions, suggestionListFor(pr.key, pr.suggestionKeys ?? []));
         paramSuggestionCache.value[pr.key] = suggestions;
         const dependsOnChanged = !!changedKey && (pr.suggestionKeys ?? []).some((key) => key.includes(`{${changedKey}}`));
-        if (!dependsOnChanged || !suggestions.length) continue;
+        if (!dependsOnChanged) continue;
         const current = paramValues.value[pr.key];
-        if (!current || previousSuggestions.includes(current)) {
-            paramValues.value[pr.key] = suggestions[0];
+        if (!suggestions.includes(current)) {
+            paramValues.value[pr.key] = suggestions.length === 1 ? suggestions[0] : '';
         }
     }
 }
@@ -410,6 +433,14 @@ function onParamInput(changedKey?: string): void {
     const s = activeSender.value;
     if (!s) return;
     senderGeneration++;
+    if (changedKey && isDeviceKey(changedKey)) {
+        draftEpoch++;
+        // 按旧机场自动填入的坐标不能沿用到新的目标。
+        for (const param of s.params ?? []) {
+            if (autoFilledKeys.has(param.key) || isDevicePosition(s, param.key)) paramValues.value[param.key] = '';
+        }
+        autoFilledKeys.clear();
+    }
     refreshParamSuggestions(changedKey);
     syncTemplateOutput(s);
 }
@@ -455,6 +486,7 @@ async function runParamAction(paramKey: string, action: SenderParamAction): Prom
         const changedKeys = Object.keys(data);
         for (const [key, value] of Object.entries(data)) {
             paramValues.value[key] = String(value ?? '');
+            if (action.id === 'airportPositionPlus30') autoFilledKeys.add(key);
         }
         for (const key of changedKeys) refreshParamSuggestions(key);
         onParamInput();
@@ -463,29 +495,23 @@ async function runParamAction(paramKey: string, action: SenderParamAction): Prom
     fillParamValue(paramKey, String(data ?? ''));
 }
 
-watch(
-    () => paramMem.state.data,
-    () => {
-        const s = activeSender.value;
-        if (!s) return;
-        let changed = false;
-        for (const pr of s.params ?? []) {
-            const previousSuggestions = paramSuggestionCache.value[pr.key] ?? [];
-            const suggestions = stableSuggestionList(previousSuggestions, suggestionListFor(pr.key, pr.suggestionKeys ?? []));
-            const latest = suggestions[0];
-            if (!latest) continue;
-            const current = paramValues.value[pr.key];
-            paramSuggestionCache.value[pr.key] = suggestions;
-            if (!current) {
-                paramValues.value[pr.key] = latest;
-                changed = true;
-            }
+watch([() => conn.selectedId, () => conn.selectedState], ([id]) => {
+    draftEpoch++;
+    paramMem.setConnection(id);
+    if (activeSender.value) pickSender(senderKey(activeSender.value));
+}, { flush: 'sync' });
+
+watch(() => paramMem.version, () => {
+    const sender = activeSender.value;
+    if (!sender) return;
+    for (const pr of sender.params ?? []) {
+        const previous = paramSuggestionCache.value[pr.key] ?? [];
+        const values = stableSuggestionList(previous, suggestionListFor(pr.key, pr.suggestionKeys ?? []));
+        if (values.length !== previous.length || values.some((v, i) => previous[i] !== v)) {
+            paramSuggestionCache.value[pr.key] = values;
         }
-        if (changed) syncTemplateOutput(s, false);
-        if (changed) senderGeneration++;
-    },
-    { deep: true }
-);
+    }
+});
 
 watch(
     () => plugins.allSenders,
@@ -541,8 +567,16 @@ const historyList = computed(() => {
                             >{{ actionLabel(action) }}</button>
                         </span>
                     </label>
+                    <template v-if="isDeviceKey(p.key)">
+                        <input v-model.trim="paramValues[p.key]" :list="'sn-' + p.key"
+                               :placeholder="p.placeholder || '搜索或填写设备 SN'" autocomplete="off"
+                               @input="onParamInput(p.key)" />
+                        <datalist :id="'sn-' + p.key">
+                            <option v-for="v in (paramSuggestionCache[p.key] ?? [])" :key="v" :value="v"></option>
+                        </datalist>
+                    </template>
                     <select
-                        v-if="p.type === 'select' && (p.options?.length || (paramSuggestionCache[p.key] ?? []).length)"
+                        v-else-if="p.type === 'select' && (p.options?.length || (paramSuggestionCache[p.key] ?? []).length)"
                         v-model="paramValues[p.key]"
                         @change="onParamInput(p.key)"
                     >

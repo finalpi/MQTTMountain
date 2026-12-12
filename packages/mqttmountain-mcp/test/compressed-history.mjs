@@ -95,6 +95,10 @@ function createFallbackFixture(logRoot) {
     const blob = compressBucket(bucket.raw);
     db.prepare('INSERT INTO buckets(bucket_ts, topic, blob, count, bytes) VALUES (?, ?, ?, ?, ?)')
       .run(BUCKET_SEC, TOPIC, blob, 1, blob.length);
+    const binary = encodeRawBucket([{ offset: 990, payload: Buffer.from([0xff, 0, 0x80]) }]);
+    const binaryBlob = compressBucket(binary.raw);
+    db.prepare('INSERT INTO buckets(bucket_ts, topic, blob, count, bytes) VALUES (?, ?, ?, ?, ?)')
+      .run(BUCKET_SEC, 'a/first-by-topic', binaryBlob, 1, binaryBlob.length);
   } finally {
     db.close();
   }
@@ -137,6 +141,14 @@ async function run() {
       arguments: { connectionId: FALLBACK_CONNECTION_ID, keyword: 'fallback-compressed-marker', payloadMode: 'full', limit: 10 }
     }));
     expectPayload(fallback, 'fallback-compressed-marker');
+    const binary = toolJson(await client.callTool({
+      name: 'mqttmountain_query_history',
+      arguments: { connectionId: FALLBACK_CONNECTION_ID, order: 'desc', payloadMode: 'base64', limit: 1 }
+    })).messages?.[0];
+    if (binary?.time !== BUCKET_SEC * 1000 + 990 || binary.payloadSize !== 3 || binary.payloadBase64 !== '/wCA') {
+      throw new Error('原始桶同秒倒序或二进制字节错误');
+    }
+    console.log('✓ 无索引倒序归并保留原始二进制字节');
     const recent = toolJson(await client.callTool({
       name: 'mqttmountain_recent_messages',
       arguments: { connectionId: CONNECTION_ID, topic: TOPIC, limit: 10 }

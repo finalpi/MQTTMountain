@@ -19,7 +19,20 @@ const bridge = `
 <script>
 window.MqttMountainHost = {
   api: window.parent.api,
-  bridge: window.parent.__MM_PLUGIN_HOST_BRIDGE__,
+  bridge: (() => {
+    const host = window.parent.__MM_PLUGIN_HOST_BRIDGE__;
+    const owner = window.frameElement;
+    if (!host) return undefined;
+    return {
+      ...host,
+      publish(request) {
+        if (!owner?.isConnected || owner.contentWindow !== window || window.parent.__MM_PLUGIN_HOST_BRIDGE__ !== host) {
+          return Promise.resolve({ success: false, message: '插件页面已关闭，请重新打开后再操作' });
+        }
+        return host.publish(request);
+      }
+    };
+  })(),
   view: ${JSON.stringify({
       id: view.id,
       name: view.name,

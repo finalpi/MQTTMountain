@@ -1,4 +1,4 @@
-import { app } from 'electron';
+import { app, safeStorage } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
@@ -114,7 +114,15 @@ export function readConnectionsStrict(): ConnectionsFile {
     const data = JSON.parse(row.value) as ConnectionsFile;
     if (!Array.isArray(data.connections)) throw new Error('连接配置格式无效');
     return {
-        connections: data.connections,
+        connections: data.connections.map(item => {
+            const { protectedPassword, ...config } = item as typeof item & { protectedPassword?: string };
+            if (protectedPassword == null) return config;
+            try {
+                return { ...config, password: safeStorage.decryptString(Buffer.from(protectedPassword, 'base64')) };
+            } catch {
+                throw new Error('无法解密本机连接密码，请使用保存配置时的系统账户打开，原配置已保留');
+            }
+        }),
         selectedId: data.selectedId ?? null
     };
 }
@@ -130,7 +138,16 @@ export function readConnections(): ConnectionsFile {
 
 export function writeConnections(data: ConnectionsFile): void {
     const value = JSON.stringify({
-        connections: data.connections || [],
+        // 旧版明文配置在下一次显式保存时迁移。系统密钥不可用时不要静默写回明文。
+        connections: data.connections.map(item => {
+            const { password, ...config } = item;
+            if (!password) return { ...config, password: '' };
+            if (!safeStorage.isEncryptionAvailable()
+                || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')) {
+                throw new Error('系统凭据存储不可用，无法安全保存连接密码');
+            }
+            return { ...config, protectedPassword: safeStorage.encryptString(password).toString('base64') };
+        }),
         selectedId: data.selectedId ?? null
     });
     getDb().prepare('INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)').run('connections', value);

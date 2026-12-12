@@ -107,7 +107,11 @@ onMounted(async () => {
             toast.success(`日志磁盘空间已恢复：剩余 ${free}，历史写入已恢复。`);
         }
     });
-    await Promise.all([conn.load(), settings.load(), plugins.refresh()]);
+    teardownPluginHostBridge = installPluginHostBridge();
+    await Promise.all([
+        conn.load().catch(error => toast.error(error instanceof Error ? error.message : '连接配置读取失败')),
+        settings.load(), plugins.refresh()
+    ]);
     msg.setLimits(settings.state.maxMemoryMessages, settings.state.maxPerTopic);
     await Promise.all(
         conn.list.map(async (item) => {
@@ -126,7 +130,6 @@ onMounted(async () => {
     start();
     logRendererDiagnostics();
     rendererDiagnosticsTimer = window.setInterval(logRendererDiagnostics, 60_000);
-    teardownPluginHostBridge = installPluginHostBridge();
     void updater.check({ silent: true });
     void plugins.checkUpdates().then((result) => {
         if (result.ok && plugins.availableUpdates.length) {

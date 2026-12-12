@@ -28,7 +28,11 @@ async function run() {
       storage.enqueueMessage(connectionId, 'fixture/before', `before-${i}`, tsMs + i);
     }
 
-    const maintenance = storage.clearLogsWithoutConnectionsAsync([connectionId]);
+    // 只删除明确指定的连接。其他未加载到配置列表的历史不能被顺带清除。
+    storage.enqueueMessage('deleted', 'fixture/remove', 'discard', tsMs);
+    storage.enqueueMessage('preserved', 'fixture/keep', 'keep', tsMs);
+    await storage.flushStorageAsync();
+    const maintenance = storage.clearLogsAsync('deleted', true);
     for (let i = 0; i < 50; i++) {
       storage.enqueueMessage(connectionId, 'fixture/during', `during-${i}`, tsMs + 1_000 + i);
     }
@@ -41,6 +45,8 @@ async function run() {
     ]);
     await storage.flushStorageAsync();
 
+    if (fs.existsSync(path.join(logRoot, 'deleted', '2026-07-15-09.db'))) throw new Error('指定历史未清除');
+    if (!fs.existsSync(path.join(logRoot, 'preserved', '2026-07-15-09.db'))) throw new Error('其他历史被误删');
     const dbPath = path.join(logRoot, connectionId, '2026-07-15-09.db');
     const db = new Database(dbPath, { readonly: true });
     try {

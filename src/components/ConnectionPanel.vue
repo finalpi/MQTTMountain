@@ -6,6 +6,7 @@ import { useToast } from '@/composables/useToast';
 import { useSubscriptionSync } from '@/composables/useSubscriptionSync';
 import type { ConnectionConfig, MqttProtocol } from '@shared/types';
 import { randomClientId } from '@/utils/format';
+import { decryptConnections, encryptConnections, isEncryptedBackup, publicConnections, type EncryptedBackup } from '@/utils/connectionBackup';
 
 const conn = useConnectionStore();
 const msg = useMessageStore();
@@ -183,7 +184,7 @@ async function removeConn(id: string): Promise<void> {
     const previousDirty = conn.dirty;
     conn.remove(id);
     try {
-        await conn.persist();
+        await conn.persist(id);
         resetSubs(id);
         msg.dropBucket(id, true);
         toast.success('连接配置已删除');
@@ -214,14 +215,64 @@ async function duplicateConn(id: string): Promise<void> {
     }
 }
 
-async function exportConfigs(): Promise<void> {
-    const blob = new Blob([JSON.stringify({ connections: conn.list, selectedId: conn.selectedId }, null, 2)], { type: 'application/json' });
+const backupDialog = ref<HTMLDialogElement | null>(null);
+const backupBusy = ref(false);
+const backupEncrypted = ref(false);
+const backupPassword = ref('');
+const backupConfirm = ref('');
+const backupError = ref('');
+const backupToImport = ref<EncryptedBackup | null>(null);
+
+function resetBackup(): void {
+    backupPassword.value = '';
+    backupConfirm.value = '';
+    backupError.value = '';
+    backupToImport.value = null;
+    backupEncrypted.value = false;
+}
+
+function exportConfigs(): void {
+    resetBackup();
+    backupDialog.value?.showModal();
+}
+
+async function downloadConfigs(): Promise<void> {
+    const config = { connections: conn.list, selectedId: conn.selectedId };
+    const data = backupEncrypted.value
+        ? await encryptConnections(config, backupPassword.value)
+        : publicConnections(config);
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     const url = URL.createObjectURL(blob);
     a.href = url;
-    a.download = `mqtt-mountain-config-${Date.now()}.json`;
+    a.download = `mqtt-mountain-${backupEncrypted.value ? 'encrypted' : 'config'}-${Date.now()}.json`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+async function submitBackup(): Promise<void> {
+    if (backupBusy.value) return;
+    backupError.value = '';
+    if (backupEncrypted.value && backupPassword.value !== backupConfirm.value) {
+        backupError.value = '两次输入的备份密码不一致';
+        return;
+    }
+    backupBusy.value = true;
+    try {
+        if (backupToImport.value) {
+            const data = await decryptConnections(backupToImport.value, backupPassword.value);
+            await importConnections(data, true);
+        } else {
+            await downloadConfigs();
+        }
+        backupDialog.value?.close();
+    } catch {
+        backupError.value = backupToImport.value ? '导入失败，请检查密码、备份文件及配置写入权限' : '导出失败，请检查备份密码和运行环境';
+    } finally {
+        backupPassword.value = '';
+        backupConfirm.value = '';
+        backupBusy.value = false;
+    }
 }
 
 function importConfigs(): void {
@@ -232,21 +283,41 @@ async function onImportFile(e: Event): Promise<void> {
     const input = e.target as HTMLInputElement;
     const f = input.files?.[0];
     if (!f) return;
+    input.value = '';
+    try {
+        const data: unknown = JSON.parse(await f.text());
+        if (isEncryptedBackup(data)) {
+            resetBackup();
+            backupToImport.value = data;
+            backupDialog.value?.showModal();
+            return;
+        }
+        await importConnections(data, false);
+    } catch {
+        // 解析器异常可能附带含密码的 JSON 片段，不直接展示或记录。
+        toast.error('导入失败，请检查连接配置文件及配置写入权限');
+    }
+}
+
+async function importConnections(data: unknown, encrypted: boolean): Promise<void> {
+    const arr: unknown[] = Array.isArray(data) ? data : (data && typeof data === 'object'
+        && 'connections' in data && Array.isArray(data.connections) ? data.connections : []);
+    if (!arr.length) throw new Error('文件中没有连接配置');
     const previousList = JSON.parse(JSON.stringify(conn.list)) as ConnectionConfig[];
     const previousSelectedId = conn.selectedId;
     const previousDirty = conn.dirty;
     try {
-        const text = await f.text();
-        const data = JSON.parse(text);
-        const arr = Array.isArray(data) ? data : (data && typeof data === 'object' && Array.isArray(data.connections) ? data.connections : []);
-        if (!arr.length) throw new Error('文件中没有连接配置');
         const existingIds = new Set(conn.list.map((item) => item.id));
+        const existingClientIds = new Set(conn.list.map((item) => item.clientId));
         for (const item of arr) {
             if (!item || typeof item !== 'object') throw new Error('连接配置格式不正确');
             const raw = item as Record<string, unknown>;
             let id = String(raw.id ?? '');
             if (!id || existingIds.has(id)) id = (Date.now() + Math.random()).toString(36);
             existingIds.add(id);
+            const clientId = encrypted && typeof raw.clientId === 'string' && raw.clientId && !existingClientIds.has(raw.clientId)
+                ? raw.clientId : randomClientId();
+            existingClientIds.add(clientId);
             conn.list.push(normalizeConnectionConfig({
                 id,
                 name: typeof raw.name === 'string' ? raw.name : '导入连接',
@@ -256,7 +327,7 @@ async function onImportFile(e: Event): Promise<void> {
                 path: typeof raw.path === 'string' ? raw.path : '/mqtt',
                 username: typeof raw.username === 'string' ? raw.username : '',
                 password: typeof raw.password === 'string' ? raw.password : '',
-                clientId: randomClientId(),
+                clientId,
                 subscriptions: Array.isArray(raw.subscriptions) ? raw.subscriptions as ConnectionConfig['subscriptions'] : [],
                 disabledTopics: Array.isArray(raw.disabledTopics) ? raw.disabledTopics as string[] : [],
                 createdAt: Number(raw.createdAt) || Date.now(),
@@ -272,9 +343,7 @@ async function onImportFile(e: Event): Promise<void> {
         conn.selectedId = previousSelectedId;
         conn.touch();
         conn.dirty = previousDirty;
-        toast.error('导入失败：' + (err as Error).message);
-    } finally {
-        input.value = '';
+        throw err;
     }
 }
 
@@ -289,11 +358,32 @@ watch(
         <div class="panel-head">
             <h2>📡 连接管理</h2>
             <span class="spacer"></span>
-            <button class="btn btn-mini" @click="exportConfigs" title="导出全部">📤</button>
+            <button class="btn btn-mini" @click="exportConfigs" title="导出脱敏配置或加密备份">📤</button>
             <button class="btn btn-mini" @click="importConfigs" title="导入">📥</button>
             <input ref="fileInput" type="file" accept=".json" style="display: none" @change="onImportFile" />
             <button class="btn btn-mini btn-success" @click="newConn">➕ 新增</button>
         </div>
+        <dialog ref="backupDialog" class="backup-dialog" @close="resetBackup" @cancel="backupBusy && $event.preventDefault()">
+            <form @submit.prevent="submitBackup">
+                <strong>{{ backupToImport ? '导入加密备份' : '导出连接配置' }}</strong>
+                <template v-if="!backupToImport">
+                    <label><input type="checkbox" v-model="backupEncrypted" :disabled="backupBusy" /> 保留凭据并加密备份</label>
+                    <p v-if="!backupEncrypted">默认移除用户名、密码、客户端 ID 和地址查询参数。文件仍包含连接名称、地址和订阅主题，分享前请检查。</p>
+                    <p v-else>备份包含连接凭据。请单独保管备份密码，遗忘后无法恢复。</p>
+                </template>
+                <input v-if="backupToImport || backupEncrypted" v-model="backupPassword" type="password" autocomplete="off"
+                    :disabled="backupBusy" required placeholder="备份密码" aria-label="备份密码" />
+                <input v-if="backupEncrypted" v-model="backupConfirm" type="password" autocomplete="new-password"
+                    :disabled="backupBusy" required placeholder="再次输入备份密码" aria-label="再次输入备份密码" />
+                <p v-if="backupError" role="alert">{{ backupError }}</p>
+                <div>
+                    <button type="button" class="btn" :disabled="backupBusy" @click="backupDialog?.close()">取消</button>
+                    <button class="btn btn-primary" type="submit" :disabled="backupBusy">
+                        {{ backupBusy ? '处理中…' : backupToImport ? '解密并导入' : backupEncrypted ? '导出加密备份' : '导出脱敏配置' }}
+                    </button>
+                </div>
+            </form>
+        </dialog>
         <div class="panel-body">
             <div class="split">
                 <div class="list">
@@ -376,6 +466,21 @@ watch(
 </template>
 
 <style lang="scss" scoped>
+.backup-dialog {
+    width: min(420px, 88vw);
+    margin: auto;
+    padding: 20px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    color: var(--text-1);
+    background: var(--panel-body-bg);
+    &::backdrop { background: rgba(0, 0, 0, .45); }
+    form { display: grid; gap: 12px; }
+    form > div { display: flex; gap: 8px; justify-content: flex-end; }
+    input[type="password"] { padding: 8px; color: var(--text-0); background: var(--input-bg); border: 1px solid var(--border); }
+    p { margin: 0; line-height: 1.6; }
+    [role="alert"] { color: var(--danger, #ef4444); }
+}
 .split {
     display: grid;
     grid-template-rows: minmax(90px, auto) 1fr;

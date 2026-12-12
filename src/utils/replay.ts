@@ -1,11 +1,11 @@
 ﻿import JSZip from 'jszip';
-import type { HistoryMessage } from '@shared/types';
+import type { HistoryMessage, PayloadMetadata } from '@shared/types';
 
 const MAX_REPLAY_FILE_BYTES = 128 * 1024 * 1024;
 const MAX_REPLAY_ROWS = 500_000;
 const MAX_ZIP_TEXT_BYTES = 256 * 1024 * 1024;
 
-export interface ReplayMessage {
+export interface ReplayMessage extends PayloadMetadata {
     topic: string;
     payload: string;
     time: number;
@@ -74,6 +74,12 @@ interface LooseRow {
     Topic?: unknown;
     payload?: unknown;
     Payload?: unknown;
+    payloadBase64?: unknown;
+    PayloadBase64?: unknown;
+    payloadEncoding?: unknown;
+    PayloadEncoding?: unknown;
+    payloadTruncated?: unknown;
+    PayloadTruncated?: unknown;
     time?: unknown;
     createAt?: unknown;
     qos?: unknown;
@@ -98,6 +104,24 @@ function toBoolean(value: unknown): boolean {
     return Boolean(value);
 }
 
+/** 有二进制标记时绝不回退到可能已经出现替换字符的 UTF-8 预览。 */
+function replayMetadata(raw: LooseRow): PayloadMetadata {
+    const payloadBase64 = raw.payloadBase64 ?? raw.PayloadBase64;
+    const encoding = raw.payloadEncoding ?? raw.PayloadEncoding;
+    if (payloadBase64 === undefined) {
+        if (encoding === 'binary' || encoding === 'invalid-utf8' || raw.payloadTruncated || raw.PayloadTruncated) {
+            throw new Error('缺少完整的原始消息，已阻止重放');
+        }
+        return {};
+    }
+    if (typeof payloadBase64 !== 'string' || payloadBase64.length % 4 !== 0
+        || /[^A-Za-z0-9+/=]|=[^=]|={3}/u.test(payloadBase64)
+        || (payloadBase64.endsWith('=') && btoa(atob(payloadBase64.slice(-4))) !== payloadBase64.slice(-4))) {
+        throw new Error('消息中的 Base64 格式不正确，已阻止重放');
+    }
+    return { payloadBase64, payloadEncoding: encoding === 'invalid-utf8' ? encoding : 'binary' };
+}
+
 function normalizeReplayRow(raw: LooseRow, fallbackTime: number): ReplayMessage | null {
     const topic = String(raw.topic ?? raw.Topic ?? '').trim();
     if (!topic) return null;
@@ -106,6 +130,7 @@ function normalizeReplayRow(raw: LooseRow, fallbackTime: number): ReplayMessage 
     return {
         topic,
         payload,
+        ...replayMetadata(raw),
         time,
         qos: toQos(raw.qos ?? raw.QoS),
         retain: toBoolean(raw.retain ?? raw.Retain)
@@ -113,13 +138,14 @@ function normalizeReplayRow(raw: LooseRow, fallbackTime: number): ReplayMessage 
 }
 
 function sortRows(rows: ReplayMessage[]): ReplayMessage[] {
-    return rows.slice().sort((a, b) => a.time - b.time);
+    return rows.sort((a, b) => a.time - b.time);
 }
 
 export function replayRowsFromHistory(rows: HistoryMessage[], qos: 0 | 1 | 2, retain: boolean): ReplayMessage[] {
     return sortRows(rows.map((row) => ({
         topic: row.topic,
         payload: row.payload,
+        ...replayMetadata(row),
         time: row.time,
         qos,
         retain
@@ -149,13 +175,14 @@ export function parseReplayJsonlText(text: string, sourceName = 'JSONL'): Replay
     const base = Date.now();
     const rows: ReplayMessage[] = [];
     for (let i = 0; i < lines.length; i++) {
+        let parsed: LooseRow;
         try {
-            const parsed = JSON.parse(lines[i]) as LooseRow;
-            const row = normalizeReplayRow(parsed, base + i);
-            if (row) rows.push(row);
+            parsed = JSON.parse(lines[i]) as LooseRow;
         } catch {
             throw new Error(`${sourceName} 第 ${i + 1} 行不是合法 JSON`);
         }
+        const row = normalizeReplayRow(parsed, base + i);
+        if (row) rows.push(row);
     }
     if (!rows.length) throw new Error('没有识别到可回放的消息');
     return sortRows(rows);
@@ -186,7 +213,7 @@ export async function parseReplayZipFile(file: File): Promise<ReplayMessage[]> {
         if (rows.length + parsed.length > MAX_REPLAY_ROWS) {
             throw new Error(`回放消息不能超过 ${MAX_REPLAY_ROWS.toLocaleString()} 条`);
         }
-        rows.push(...parsed);
+        for (const row of parsed) rows.push(row);
     }
     if (!rows.length) throw new Error('ZIP 中没有找到可回放的 JSON/JSONL 数据');
     return sortRows(rows);

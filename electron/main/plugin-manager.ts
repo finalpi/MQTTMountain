@@ -335,13 +335,15 @@ class PluginManager {
     }
 
     /** 执行 decode：遍历所有已启用且实现 decode 的插件，第一个非 null 结果获胜 */
-    async decode(topic: string, payload: string): Promise<DecodedResult | null> {
+    async decode(topic: string, payload: string, summary?: { time?: number }): Promise<DecodedResult | null> {
         for (const p of this.plugins.values()) {
             if (!p.enabled || !p.loaded || !p.runtime?.decode) continue;
             if (!pluginAcceptsTopic(p.manifest, topic)) continue;
             try {
-                const r = await p.runtime.decode(topic, payload);
-                if (r) return r;
+                const r = summary && p.runtime.decodeSummary
+                    ? await p.runtime.decodeSummary(topic, payload, summary)
+                    : await p.runtime.decode(topic, payload);
+                if (r) return summary ? { meta: r.meta, rememberParams: r.rememberParams } : r;
             } catch (e) {
                 console.error(`[plugin:${p.manifest.id}] decode error:`, e);
             }
@@ -350,9 +352,17 @@ class PluginManager {
     }
 
     /** 批量 decode（性能：一次 IPC 解析一大批消息） */
-    async decodeBatch(items: { topic: string; payload: string }[]): Promise<(DecodedResult | null)[]> {
+    async decodeBatch(items: { topic: string; payload: string; time?: number }[]): Promise<(DecodedResult | null)[]> {
         const out = new Array<DecodedResult | null>(items.length);
-        for (let i = 0; i < items.length; i++) out[i] = await this.decode(items[i].topic, items[i].payload);
+        let started = performance.now();
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            out[i] = await this.decode(item.topic, item.payload, { time: item.time });
+            if (performance.now() - started >= 8) {
+                await new Promise<void>(resolve => setImmediate(resolve));
+                started = performance.now();
+            }
+        }
         return out;
     }
 

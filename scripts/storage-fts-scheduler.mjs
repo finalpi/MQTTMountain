@@ -91,6 +91,13 @@ async function runAttempt() {
     const oldPendingBefore = Number(readMeta(oldDbPath, 'fts_index_complete') === '0');
     if (oldPendingBefore !== 1) throw new Error('old fixture unexpectedly completed FTS before catchup');
 
+    // 排在队首的更旧分片有坏偏移，健康分片也必须可以完成。
+    const badPath = path.join(logRoot, connectionId, shardKey(oldTs - 3600000) + '.db');
+    fs.copyFileSync(oldDbPath, badPath);
+    const broken = new Database(badPath);
+    broken.exec('UPDATE history_messages SET payload_offset=-1 WHERE id=1; DELETE FROM history_fts_pending WHERE id>1');
+    broken.close();
+
     if (shardKey(Date.now()) !== currentShardKey) {
       throw new HourBoundaryRetryError('wall clock crossed an hour before the realtime fixture was written');
     }
@@ -104,6 +111,8 @@ async function runAttempt() {
     }));
     await rpc(worker, 3, 'enqueueBatch', currentBatch);
     await waitFor(() => Number(readMeta(oldDbPath, 'fts_finalized_at') || 0) > 0, 15_000, 'closed FTS finalization');
+    if (readMeta(badPath, 'fts_index_complete') !== '0') throw new Error('错误分片被错误标记为完整');
+    console.log('✓ 坏偏移分片保留未完成标记且不会阻塞后续分片');
     const diagnostics = await rpc(worker, 4, 'diagnostics');
     if (shardKey(Date.now()) !== currentShardKey) {
       throw new HourBoundaryRetryError('wall clock crossed an hour while the closed shard was indexed');
@@ -152,6 +161,15 @@ async function runAttempt() {
     console.log(`✓ closed FTS batch adapts from 500 to ${diagnostics.closedFtsBatchEntries} entries`);
     console.log('✓ closed shard candidates are scanned once and reused across batches');
     console.log('✓ current-hour FTS stays deferred while messages remain durable');
+    await rpc(worker, 10, 'manualIndex', true);
+    const writes = Array.from({ length: 4 }, (_, i) => rpc(worker, 11 + i, 'enqueueBatch', [{
+      connectionId, topic: 'live', tsMs: currentTs + 5000 + i, payload: 'ok'
+    }]));
+    const report = await rpc(worker, 15, 'diagnostics');
+    if (report.pendingDurableBatches !== 0) throw new Error('窗口已满，仍在等待定时器提交');
+    await Promise.all(writes);
+    await rpc(worker, 16, 'manualIndex', false);
+    console.log('✓ 手动索引期间仍提交实时数据，满窗口主动回执');
   } finally {
     if (worker) {
       await rpc(worker, 99, 'shutdown', undefined, 10_000).catch(() => undefined);

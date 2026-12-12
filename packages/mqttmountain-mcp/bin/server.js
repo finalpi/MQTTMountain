@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { historyCursor } from './history-cursor.js';
 import os from 'node:os';
 import path from 'node:path';
 import { inflateRawSync } from 'node:zlib';
@@ -25,7 +26,7 @@ const DEFAULT_READ_TIMEOUT_MS = 15_000;
 const MIN_READ_TIMEOUT_MS = 100;
 const MAX_READ_TIMEOUT_MS = 120_000;
 const READ_WORKER_MARKER = 'mqttmountain-read-worker-v1';
-const PACKAGE_VERSION = '0.1.7';
+const PACKAGE_VERSION = '0.1.8';
 
 function printHelp() {
   process.stdout.write(`mqttmountain-mcp ${PACKAGE_VERSION}
@@ -163,14 +164,6 @@ function unpackBucketBlob(blob) {
     throw new Error(`compressed bucket length mismatch: expected ${expectedLength}, got ${raw.length}`);
   }
   return raw;
-}
-
-function readPayloadBytesSlice(blob, payloadOffset, payloadLen) {
-  const raw = unpackBucketBlob(blob);
-  if (!raw) return null;
-  if (!Number.isSafeInteger(payloadOffset) || !Number.isSafeInteger(payloadLen)) return null;
-  if (payloadOffset < 4 || payloadLen < 0 || payloadOffset + payloadLen > raw.length) return null;
-  return raw.subarray(payloadOffset, payloadOffset + payloadLen);
 }
 
 function decodePreview(bytes, maxChars) {
@@ -753,59 +746,6 @@ function getHistoryIndexSchemaVersion(db) {
   return version === HISTORY_INDEX_SCHEMA_VERSION || OFFSET_INDEX_SCHEMA_VERSIONS.has(version) || version === LEGACY_HISTORY_INDEX_SCHEMA_VERSION ? version : null;
 }
 
-function hasOffsetIndexSchema(schemaVersion) {
-  return OFFSET_INDEX_SCHEMA_VERSIONS.has(schemaVersion);
-}
-
-function hasFtsTable(db) {
-  return getIndexMeta(db, 'fts5_enabled') === '1'
-    && tableExists(db, 'history_messages_fts');
-}
-
-function hasFtsIndex(db) {
-  return hasFtsTable(db) && getIndexMeta(db, 'fts_index_complete') !== '0';
-}
-
-function escapeFtsPhrase(term) {
-  if (/^[\p{L}\p{N}_]+$/u.test(term)) return `${term}*`;
-  return `"${String(term).replace(/"/g, '""')}"`;
-}
-
-function buildFtsMatch(conditions, terms, keywordLogic = 'and') {
-  if (conditions.length) {
-    const parts = [];
-    for (let i = 0; i < conditions.length; i++) {
-      const item = conditions[i];
-      const phrase = escapeFtsPhrase(item.term);
-      if (i === 0) parts.push(item.join === 'not' ? `NOT ${phrase}` : phrase);
-      else if (item.join === 'or') parts.push('OR', phrase);
-      else if (item.join === 'not') parts.push('NOT', phrase);
-      else parts.push('AND', phrase);
-    }
-    return parts.length ? parts.join(' ') : null;
-  }
-  if (!terms.length) return null;
-  return terms.map(escapeFtsPhrase).join(keywordLogic === 'or' ? ' OR ' : ' AND ');
-}
-
-function hasShortFtsTerm(conditions, terms) {
-  const values = conditions.length ? conditions.map((item) => item.term) : terms;
-  return values.some((term) => Array.from(term).length < 3);
-}
-
-function hasPositiveFtsTerm(conditions, terms) {
-  const values = conditions.length ? conditions.filter((item) => item.join !== 'not').map((item) => item.term) : terms;
-  return values.length > 0;
-}
-
-function canUseFts(db, state) {
-  return hasFtsIndex(db) && hasPositiveFtsTerm(state.conditions, state.terms) && !hasShortFtsTerm(state.conditions, state.terms);
-}
-
-function rowSearchText(row) {
-  return normalizeKeyword(String(row.topic || '') + String(row.search_text || ''));
-}
-
 function getUsableIndexVersion(db) {
   if (!tableExists(db, 'history_messages')) return null;
   if (getIndexMeta(db, 'index_complete') !== '1') return null;
@@ -838,242 +778,38 @@ function buildQueryState(options) {
   };
 }
 
-function createIndexedPayloadReader(filePath, connectionId, schemaVersion) {
-  let db = null;
-  let bucketStmt = null;
-  const bucketCache = new Map();
-  const hasOffsets = hasOffsetIndexSchema(schemaVersion);
-
-  const ensureOpen = () => {
-    if (db) return;
-    db = new Database(filePath, { readonly: true, fileMustExist: true });
-    bucketStmt = db.prepare('SELECT blob FROM buckets WHERE bucket_ts = ? AND topic = ?');
-  };
-
-  return {
-    read(row) {
-      ensureOpen();
-      const cacheKey = `${row.bucket_ts}|${row.topic}`;
-      let cached = bucketCache.get(cacheKey);
-      if (!cached) {
-        const bucket = bucketStmt.get(row.bucket_ts, row.topic);
-        if (!bucket) return null;
-        cached = { raw: unpackBucketBlob(bucket.blob), decoded: null };
-        bucketCache.set(cacheKey, cached);
-        if (bucketCache.size > 32) bucketCache.delete(bucketCache.keys().next().value);
-      }
-
-      const payloadLen = hasOffsets ? row.payload_len : undefined;
-      let payloadBytes = hasOffsets
-        ? readPayloadBytesSlice(cached.raw, row.payload_offset ?? -1, row.payload_len ?? -1)
-        : null;
-      let payloadText = null;
-      if (!payloadBytes) {
-        if (!cached.decoded) cached.decoded = decodeBucket(cached.raw, row.bucket_ts, row.topic, connectionId);
-        payloadText = cached.decoded[row.msg_index]?.payload ?? null;
-      }
-      if (!payloadBytes && payloadText == null) return null;
-      return { payloadBytes, payloadText, payloadSize: payloadLen };
-    },
-    close() {
-      if (db) db.close();
-      db = null;
-      bucketStmt = null;
-      bucketCache.clear();
-    }
-  };
-}
-
-function createIndexedCandidate(connectionId, state, schemaVersion, row, payloadReader, verifyPayloadMatch) {
-  const base = { connectionId, topic: row.topic, time: row.time_ms };
-  const hasOffsets = hasOffsetIndexSchema(schemaVersion);
-  let payloadSource = null;
-  if (verifyPayloadMatch) {
-    payloadSource = payloadReader.read(row);
-    if (!payloadSource) return null;
-    const payloadText = payloadSource.payloadText ?? payloadSource.payloadBytes?.toString('utf8') ?? '';
-    if (!matchesText(row.topic, payloadText, state.conditions, state.terms, state.keywordLogic)) return null;
-  }
-
-  return {
-    ...base,
-    msgIndex: row.msg_index,
-    materialize() {
-      if (state.payloadMode === 'none') return formatHistoryMessage(base, state);
-      if (state.payloadMode === 'metadata' && hasOffsets) {
-        return formatHistoryMessage(base, state, { payloadSize: row.payload_len });
-      }
-      const source = payloadSource || payloadReader.read(row);
-      return source ? formatHistoryMessage(base, state, source) : null;
-    }
-  };
-}
-
-function *iterateIndexedHistoryFile(db, filePath, connectionId, state, schemaVersion) {
-  const compact = schemaVersion === '6';
-  const useFts = !compact && canUseFts(db, state);
-  const payloadReader = createIndexedPayloadReader(filePath, connectionId, schemaVersion);
-  try {
-    let sql;
-    const params = [];
-    if (useFts) {
-      const match = buildFtsMatch(state.conditions, state.terms, state.keywordLogic);
-      const hasOffsets = hasOffsetIndexSchema(schemaVersion);
-      sql = hasOffsets
-        ? `SELECT m.bucket_ts, m.time_ms, m.topic, m.msg_index, m.search_text, m.payload_offset, m.payload_len
-           FROM history_messages_fts
-           JOIN history_messages m
-             ON m.bucket_ts = history_messages_fts.bucket_ts AND m.topic = history_messages_fts.topic AND m.msg_index = history_messages_fts.msg_index
-           WHERE history_messages_fts MATCH ? AND m.time_ms BETWEEN ? AND ?`
-        : `SELECT m.bucket_ts, m.time_ms, m.topic, m.msg_index, m.search_text
-           FROM history_messages_fts
-           JOIN history_messages m
-             ON m.bucket_ts = history_messages_fts.bucket_ts AND m.topic = history_messages_fts.topic AND m.msg_index = history_messages_fts.msg_index
-           WHERE history_messages_fts MATCH ? AND m.time_ms BETWEEN ? AND ?`;
-      params.push(match, state.startTime, state.endTime);
-      if (state.topic) {
-        sql += ' AND m.topic = ?';
-        params.push(state.topic);
-      }
-      if (state.topicKeyword) {
-        sql += ' AND instr(lower(m.topic), ?) > 0';
-        params.push(state.topicKeyword);
-      }
-      sql += state.order === 'asc'
-        ? ' ORDER BY m.time_ms ASC, m.topic ASC, m.msg_index ASC'
-        : ' ORDER BY m.time_ms DESC, m.topic DESC, m.msg_index DESC';
-    } else {
-      const hasOffsets = hasOffsetIndexSchema(schemaVersion);
-      sql = compact
-        ? 'SELECT bucket_ts, time_ms, topic, msg_index, payload_offset, payload_len FROM history_messages WHERE time_ms BETWEEN ? AND ?'
-        : hasOffsets
-          ? 'SELECT bucket_ts, time_ms, topic, msg_index, search_text, payload_offset, payload_len FROM history_messages WHERE time_ms BETWEEN ? AND ?'
-          : 'SELECT bucket_ts, time_ms, topic, msg_index, search_text FROM history_messages WHERE time_ms BETWEEN ? AND ?';
-      params.push(state.startTime, state.endTime);
-      if (state.topic) {
-        sql += ' AND topic = ?';
-        params.push(state.topic);
-      }
-      if (state.topicKeyword) {
-        sql += ' AND instr(lower(topic), ?) > 0';
-        params.push(state.topicKeyword);
-      }
-      sql += state.order === 'asc'
-        ? ' ORDER BY time_ms ASC, topic ASC, msg_index ASC'
-        : ' ORDER BY time_ms DESC, topic DESC, msg_index DESC';
-    }
-
-    const verifyPayloadMatch = compact && (state.conditions.length > 0 || state.terms.length > 0);
-    for (const row of db.prepare(sql).iterate(...params)) {
-      if (useFts || (!compact && (state.conditions.length > 0 || state.terms.length > 0))) {
-        if (!matchesSearchText(rowSearchText(row), state.conditions, state.terms, state.keywordLogic)) continue;
-      }
-      const candidate = createIndexedCandidate(
-        connectionId,
-        state,
-        schemaVersion,
-        row,
-        payloadReader,
-        verifyPayloadMatch
-      );
-      if (candidate) yield candidate;
-    }
-  } finally {
-    payloadReader.close();
-  }
-}
-
-function *iterateBucketHistoryFile(db, connectionId, state) {
-  const secMin = Math.floor(Math.max(state.startTime, -8640000000) / 1000);
-  const secMax = Math.ceil(Math.min(state.endTime, 8640000000000) / 1000);
-  let sql = 'SELECT bucket_ts, topic, blob FROM buckets WHERE bucket_ts BETWEEN ? AND ?';
-  const params = [secMin, secMax];
-  if (state.topic) {
-    sql += ' AND topic = ?';
-    params.push(state.topic);
-  }
-  if (state.topicKeyword) {
-    sql += ' AND instr(lower(topic), ?) > 0';
-    params.push(state.topicKeyword);
-  }
-  sql += state.order === 'asc'
-    ? ' ORDER BY bucket_ts ASC, topic ASC'
-    : ' ORDER BY bucket_ts DESC, topic DESC';
-
-  for (const row of db.prepare(sql).iterate(...params)) {
-    const decoded = decodeBucket(row.blob, row.bucket_ts, row.topic, connectionId);
-    const start = state.order === 'asc' ? 0 : decoded.length - 1;
-    const end = state.order === 'asc' ? decoded.length : -1;
-    const step = state.order === 'asc' ? 1 : -1;
-    for (let i = start; i !== end; i += step) {
-      const message = decoded[i];
-      if (message.time < state.startTime || message.time > state.endTime) continue;
-      if (!matchesText(message.topic, message.payload, state.conditions, state.terms, state.keywordLogic)) continue;
-      const base = { connectionId, topic: message.topic, time: message.time };
-      yield {
-        ...base,
-        msgIndex: i,
-        materialize: () => formatHistoryMessage(base, state, { payloadText: message.payload })
-      };
-    }
-  }
-}
-
-function *iterateConnectionHistory(logDir, connectionId, options) {
-  const state = buildQueryState({ ...options, offset: 0 });
-  const files = listDayFiles(logDir, connectionId, state.order !== 'asc')
-    .filter((filePath) => shardIntersectsRange(filePath, state.startTime, state.endTime));
-  for (const filePath of files) {
-    const db = new Database(filePath, { readonly: true, fileMustExist: true });
-    try {
-      const schemaVersion = getUsableIndexVersion(db);
-      if (schemaVersion) yield *iterateIndexedHistoryFile(db, filePath, connectionId, state, schemaVersion);
-      else yield *iterateBucketHistoryFile(db, connectionId, state);
-    } finally {
-      db.close();
-    }
-  }
-}
-
-function compareHistoryMessages(left, right, order) {
-  const timeDelta = Number(left.time || 0) - Number(right.time || 0);
-  if (timeDelta !== 0) return order === 'asc' ? timeDelta : -timeDelta;
-  const connectionDelta = String(left.connectionId || '').localeCompare(String(right.connectionId || ''));
-  if (connectionDelta !== 0) return connectionDelta;
-  const topicDelta = String(left.topic || '').localeCompare(String(right.topic || ''));
-  return order === 'asc' ? topicDelta : -topicDelta;
-}
-
 function queryHistory(logDir, options) {
-  const request = buildQueryState(options);
+  const state = buildQueryState(options);
   const connectionIds = options.connectionId ? [options.connectionId] : listLogConnectionIds(logDir);
-  const sources = connectionIds.map((connectionId) => {
-    const iterator = iterateConnectionHistory(logDir, connectionId, options);
-    return { iterator, current: iterator.next() };
+  const files = connectionIds.flatMap((connectionId) => listDayFiles(logDir, connectionId)
+    .filter((filePath) => shardIntersectsRange(filePath, state.startTime, state.endTime))
+    .map((filePath) => {
+      const range = shardTimeRangeFromKey(path.basename(filePath, '.db'));
+      return { path: filePath, connectionId, start: range.startTime, end: range.endTime };
+    }));
+  const { conditions, terms, keywordLogic } = state;
+  const positiveTerms = conditions.some((item) => item.join === 'not')
+    ? [] : conditions.length ? conditions.map((item) => item.term) : terms;
+  const cursor = historyCursor(files, {
+    ...state,
+    positiveTerms,
+    open: (filePath) => new Database(filePath, { readonly: true, fileMustExist: true }),
+    version: getUsableIndexVersion,
+    meta: getIndexMeta,
+    unpack: unpackBucketBlob,
+    normalize: normalizeKeyword,
+    matches: conditions.length || terms.length
+      ? (topic, payload) => matchesText(topic, payload, conditions, terms, keywordLogic)
+      : undefined
   });
-
   const out = [];
-  let skipped = 0;
-  try {
-    while (out.length < request.limit) {
-      let selected = null;
-      for (const source of sources) {
-        if (source.current.done) continue;
-        const candidate = source.current.value;
-        if (!selected || compareHistoryMessages(candidate, selected.candidate, request.order) < 0) {
-          selected = { source, candidate };
-        }
-      }
-      if (!selected) break;
-
-      const message = selected.candidate.materialize();
-      selected.source.current = selected.source.iterator.next();
-      if (!message) continue;
-      if (skipped < request.offset) skipped += 1;
-      else out.push(message);
-    }
-  } finally {
-    for (const source of sources) source.iterator.return?.();
+  for (const row of cursor) {
+    const base = { connectionId: row.connectionId, topic: row.topic, time: row.time };
+    const needBytes = state.payloadMode !== 'none' && !(state.payloadMode === 'metadata' && row.size != null);
+    const payloadBytes = needBytes ? row.read() : null;
+    if (needBytes && !payloadBytes) continue;
+    out.push(formatHistoryMessage(base, state, { payloadBytes, payloadSize: row.size }));
+    if (out.length >= state.limit) break;
   }
   return out;
 }

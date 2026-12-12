@@ -124,11 +124,13 @@ export function useMqttReplay() {
                     state.currentTopic = row.topic;
                     state.currentTime = row.time;
                     const tw = options.timestampRewrite ?? 'off';
-                    const payload = rewriteReplayPayloadTimestamps(row.payload, tw);
+                    // 二进制消息必须按原字节发送，预览文本不参与时间戳改写。
+                    const payload = row.payloadBase64 != null ? row.payload : rewriteReplayPayloadTimestamps(row.payload, tw);
                     const result = await window.api.mqttPublish({
                         connectionId: options.connectionId,
                         topic: row.topic,
                         payload,
+                        ...(row.payloadBase64 != null ? { payloadBase64: row.payloadBase64 } : {}),
                         qos: row.qos,
                         retain: row.retain
                     });

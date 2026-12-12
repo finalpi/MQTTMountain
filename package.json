@@ -1,6 +1,6 @@
 {
   "name": "mqttmountain",
-  "version": "1.0.53",
+  "version": "1.0.54",
   "description": "高性能 MQTT 客户端（Electron + Vue 3 + TS）",
   "main": "dist-electron/main/index.js",
   "author": "",
@@ -19,6 +19,8 @@
     "test:history-query-regressions": "electron scripts/history-query-regressions.mjs",
     "test:log-dir-safety": "electron scripts/log-dir-safety-regressions.mjs",
     "test:storage-corruption": "electron scripts/storage-corruption-regressions.mjs",
+    "test:plugin-window": "node scripts/plugin-window-regressions.cjs",
+    "test:mqtt-pipeline": "node scripts/mqtt-pipeline-regressions.mjs",
     "test:mqtt-service": "node scripts/mqtt-service-regressions.mjs",
     "test:payload-codec": "node scripts/payload-codec-regressions.mjs",
     "test:history-export-regressions": "electron scripts/history-export-regressions.mjs",

@@ -178,3 +178,14 @@ module.exports = {
 参考最小骨架（当前仓库 `examples/plugin-template/` 目录）：
 - [mqttmountain-plugin.json](../examples/plugin-template/mqttmountain-plugin.json)
 - [index.js](../examples/plugin-template/index.js)
+
+## 高频消息和连接切换
+
+- 可选的 `decodeSummary(topic, payload, { time })` 接收本机收包时间，返回 `meta` 和 `rememberParams`。没有该方法时宿主兼容调用 `decode`，列表仍只回传上述字段。打开详情时仍调用完整的 `decode`。
+- `getVersion()` 和 `getSnapshot()` 返回 `connectionEpoch`。动作开始时保存 `selectedConnectionId` 和 `connectionEpoch`，发布时同时传 `connectionId` 与 `connectionEpoch`，宿主会拒绝已切换或重连的会话。插件还应在每次等待后核对设备选择。
+- 增量快照请求使用上一批的 `messageEpoch`、`afterMessageSeq` 和 `afterTimelineVersion`。`messages` 是新增行，`updatedMessages` 是解码后补齐的旧行，以 `seq` 替换。按 `oldestMessageSeq` 定位当前窗口起点。全量响应需整体替换缓存。
+- 收包产生的候选值只存在当前连接的内存里。用户手工输入的历史按连接单独保存，不再自动使用来源不明的旧全局候选。
+
+## 离线验证
+
+执行 `npm run test:mqtt-pipeline` 检查断开排空、背压、回补、会话隔离与订阅恢复。主程序和子模块构建完成后，执行 `npm run test:plugin-window`，在独立临时资料目录打开隐藏的 Electron 窗口验证已构建的插件、SN 筛选和配对，不会连接 Broker。

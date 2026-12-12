@@ -1,6 +1,8 @@
 ﻿
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue';
+import DynamicVirtualList from '@/components/DynamicVirtualList.vue';
+import { HistoryWindow } from '@/utils/historyWindow';
 import { useConnectionStore } from '@/stores/connection';
 import { useToast } from '@/composables/useToast';
 import { useFormatViewer } from '@/composables/useFormatViewer';
@@ -59,16 +61,17 @@ const endTime = ref<string>('');
 const keywordConditions = ref<KeywordCondition[]>([{ term: '', join: 'and' }]);
 const scope = ref<'current' | 'all'>('current');
 const historyOrder = ref<'desc' | 'asc'>('desc');
-const rows = ref<HistoryMessage[]>([]);
+const rows = shallowRef<HistoryMessage[]>([]);
+const activeHistory = shallowRef<HistoryWindow | null>(null);
+const importing = ref(false);
+const preparingReplay = ref(false);
 const dataSource = ref<'history' | 'imported'>('history');
 const selectedTopic = ref<string | null>(null);
 const loading = ref(false);
 const loadingMore = ref(false);
 const exporting = ref(false);
 const queryLimit = ref(500);
-const hasMoreHistory = ref(false);
-const topicScrollEl = ref<HTMLElement | null>(null);
-const detailScrollEl = ref<HTMLElement | null>(null);
+const hasMoreHistory = computed(() => activeHistory.value?.hasMore ?? false);
 const detailVisibleCount = ref(120);
 const topicVisibleCount = ref(200);
 const DETAIL_BATCH = 120;
@@ -116,46 +119,36 @@ const exportDialog = ref<ExportDialogState>({
     dirPath: ''
 });
 
+type DisplayMessage = Omit<HistoryMessage, 'connectionId'>;
+
 interface TopicGroup {
     topic: string;
-    items: HistoryMessage[];
+    items: DisplayMessage[];
     lastTime: number;
 }
 
-interface HistoryTopicCache {
-    version: number;
-    totalRows: number;
-    groups: Map<string, TopicGroup>;
-    sorted: TopicGroup[];
-    sortedVersion: number;
-    sortedKey: TopicSort | null;
-}
-
-const historyTopicCache = shallowRef<HistoryTopicCache>({
-    version: 0,
-    totalRows: 0,
-    groups: new Map(),
-    sorted: [],
-    sortedVersion: -1,
-    sortedKey: null
-});
-
 const canReplayToMqtt = computed(() => Boolean(conn.selectedId) && conn.selectedState === 'connected');
-const replaySourceRows = shallowRef<HistoryMessage[]>([]);
-const importedHistoryRows = shallowRef<HistoryMessage[]>([]);
-const replayPreviewRows = computed<HistoryMessage[]>(() => {
+const replaySourceRows = shallowRef<ReplayMessage[]>([]);
+const replayCount = computed(() => dataSource.value === 'imported'
+    ? importedRows.value.length : activeHistory.value?.loaded ?? 0);
+const replayBusy = computed(() => importing.value || preparingReplay.value || replay.state.running);
+const canStartReplay = computed(() => canReplayToMqtt.value && replayCount.value > 0 &&
+    !loading.value && !loadingMore.value && !replayBusy.value);
+const replayPreviewRows = computed<ReplayMessage[]>(() => {
     if (!replay.state.running || replaySourceRows.value.length === 0) return [];
     const end = replay.state.currentIndex >= 0 ? Math.min(replay.state.currentIndex + 1, replaySourceRows.value.length) : 0;
     return replaySourceRows.value.slice(Math.max(0, end - REPLAY_PREVIEW_LIMIT), end);
 });
-const displayRows = computed<HistoryMessage[]>(() => {
+const displayRows = computed<DisplayMessage[]>(() => {
     if (replay.state.running) return replayPreviewRows.value;
-    return dataSource.value === 'imported' ? importedHistoryRows.value : rows.value;
+    return dataSource.value === 'imported' ? importedRows.value : rows.value;
 });
 const replayHint = computed(() => {
-    if (!conn.selectedId) return '请先选择一个目标连接';
-    if (conn.selectedState !== 'connected') return '目标连接需要处于已连接状态';
-    return `将真实发布到当前连接：${conn.selected?.name || conn.selectedId}`;
+    const target = replay.state.running ? replay.state.connectionId : conn.selectedId;
+    if (!target) return '请先选择一个目标连接';
+    if (!replay.state.running && conn.selectedState !== 'connected') return '目标连接需要处于已连接状态';
+    const targetName = conn.list.find((item) => item.id === target)?.name || target;
+    return `${replayCount.value.toLocaleString()} 条 → ${targetName}（真实发布）`;
 });
 
 function sortTopicGroups(list: TopicGroup[], sort: TopicSort): TopicGroup[] {
@@ -167,38 +160,11 @@ function sortTopicGroups(list: TopicGroup[], sort: TopicSort): TopicGroup[] {
     }
 }
 
-function buildTopicGroups(sourceRows: HistoryMessage[]): TopicGroup[] {
-    const startedAt = performance.now();
-    const m = new Map<string, TopicGroup>();
-    for (const r of sourceRows) {
-        let g = m.get(r.topic);
-        if (!g) {
-            g = { topic: r.topic, items: [], lastTime: 0 };
-            m.set(r.topic, g);
-        }
-        g.items.push(r);
-        if (r.time > g.lastTime) g.lastTime = r.time;
-    }
-    const result = sortTopicGroups([...m.values()], topicSort.value);
-    recordRendererPerf('history.group-rows', performance.now() - startedAt, sourceRows.length);
-    return result;
-}
-
-function resetHistoryGroupCache(): void {
-    historyTopicCache.value = {
-        version: historyTopicCache.value.version + 1,
-        totalRows: 0,
-        groups: new Map(),
-        sorted: [],
-        sortedVersion: -1,
-        sortedKey: null
-    };
-}
-
-function rebuildHistoryGroupCache(): void {
+// 所有展示数据来自同一个不可变窗口。切换页时替换分组数组，避免浅缓存复用导致明细滞后。
+const topicGroups = computed(() => {
     const startedAt = performance.now();
     const groups = new Map<string, TopicGroup>();
-    for (const row of rows.value) {
+    for (const row of displayRows.value) {
         let group = groups.get(row.topic);
         if (!group) {
             group = { topic: row.topic, items: [], lastTime: 0 };
@@ -207,75 +173,20 @@ function rebuildHistoryGroupCache(): void {
         group.items.push(row);
         if (row.time > group.lastTime) group.lastTime = row.time;
     }
-    historyTopicCache.value = {
-        version: historyTopicCache.value.version + 1,
-        totalRows: rows.value.length,
-        groups,
-        sorted: [],
-        sortedVersion: -1,
-        sortedKey: null
-    };
-    recordRendererPerf('history.rebuild-groups', performance.now() - startedAt, rows.value.length);
-}
-
-function appendHistoryRows(newRows: HistoryMessage[]): void {
-    if (!newRows.length) return;
-    rows.value.push(...newRows);
-    const cache = historyTopicCache.value;
-    const groups = new Map(cache.groups);
-    for (const row of newRows) {
-        let group = groups.get(row.topic);
-        if (!group) {
-            group = { topic: row.topic, items: [], lastTime: 0 };
-            groups.set(row.topic, group);
-        }
-        group.items.push(row);
-        if (row.time > group.lastTime) group.lastTime = row.time;
-    }
-    historyTopicCache.value = {
-        version: cache.version + 1,
-        totalRows: cache.totalRows + newRows.length,
-        groups,
-        sorted: cache.sorted,
-        sortedVersion: -1,
-        sortedKey: cache.sortedKey
-    };
-}
-
-function historyGrouped(): TopicGroup[] {
-    let cache = historyTopicCache.value;
-    if (cache.totalRows !== rows.value.length) {
-        rebuildHistoryGroupCache();
-        cache = historyTopicCache.value;
-    }
-    if (cache.sortedVersion === cache.version && cache.sortedKey === topicSort.value) return cache.sorted;
-    const sorted = sortTopicGroups([...cache.groups.values()], topicSort.value);
-    historyTopicCache.value = { ...cache, sorted, sortedVersion: cache.version, sortedKey: topicSort.value };
-    return sorted;
-}
-
-const grouped = computed<TopicGroup[]>(() => {
-    if (dataSource.value === 'history' && !replay.state.running) return historyGrouped();
-    return buildTopicGroups(displayRows.value);
+    recordRendererPerf('history.group-rows', performance.now() - startedAt, displayRows.value.length);
+    return groups;
 });
-
-const detail = computed<HistoryMessage[]>(() => {
-    if (!selectedTopic.value) return [];
-    if (dataSource.value === 'history' && !replay.state.running) {
-        const cache = historyTopicCache.value;
-        if (cache.totalRows === rows.value.length) return cache.groups.get(selectedTopic.value)?.items ?? [];
-        rebuildHistoryGroupCache();
-        return historyTopicCache.value.groups.get(selectedTopic.value)?.items ?? [];
-    }
-    const matched = displayRows.value.filter((r) => r.topic === selectedTopic.value);
-    return replay.state.running ? matched.slice().reverse() : matched;
+const grouped = computed(() => sortTopicGroups([...topicGroups.value.values()], topicSort.value));
+const detail = computed<DisplayMessage[]>(() => {
+    const items = topicGroups.value.get(selectedTopic.value ?? '')?.items ?? [];
+    return replay.state.running ? items.slice().reverse() : items;
 });
-const visibleDetail = computed<HistoryMessage[]>(() => detail.value.slice(0, detailVisibleCount.value));
+const visibleDetail = computed<DisplayMessage[]>(() => detail.value.slice(0, detailVisibleCount.value));
 const visibleTopics = computed<TopicGroup[]>(() => grouped.value.slice(0, topicVisibleCount.value));
 const visibleCountLabel = computed(() => replay.state.running ? replay.state.sent : displayRows.value.length);
 const dataSourceLabel = computed(() => {
     if (replay.state.running) return `回放预览：${replay.state.sourceName}`;
-    return dataSource.value === 'imported' ? `导入数据：${importedName.value || '未命名文件'}` : '历史查询结果';
+    return dataSource.value === 'imported' ? `导入数据：${importedName.value || '未命名文件'}` : activeHistory.value?.label || '历史查询结果';
 });
 const shortKeywordRangeHint = computed(() => {
     const hasShortTerm = activeKeywordConditions().some((item) => Array.from(item.term.trim()).length > 0 && Array.from(item.term.trim()).length < 3);
@@ -286,7 +197,7 @@ const shortKeywordRangeHint = computed(() => {
     if (windowMs <= 24 * 60 * 60 * 1000) return '';
     return '短关键词会退化为扫描，建议输入至少 3 个字符或缩小时间范围。';
 });
-const historyHighlightTerms = computed(() => keywordConditions.value.map((item) => item.term));
+const historyHighlightTerms = computed(() => (activeHistory.value?.snapshot.conditions ?? keywordConditions.value).map((item) => item.term));
 const historyHighlightKey = computed(() => JSON.stringify(historyHighlightTerms.value));
 const historyHighlightMemo = new BoundedStringMemo<string>(3000);
 
@@ -329,7 +240,8 @@ function nextHistoryStreamId(): string {
 function flushPendingHistoryRows(): void {
     pendingHistoryFlush = 0;
     if (!pendingHistoryRows.length) return;
-    appendHistoryRows(pendingHistoryRows.splice(0));
+    rows.value = rows.value.concat(pendingHistoryRows);
+    pendingHistoryRows = [];
 }
 
 function queueHistoryRows(chunkRows: HistoryMessage[]): void {
@@ -347,56 +259,66 @@ async function cancelActiveHistoryStream(): Promise<void> {
         window.clearTimeout(pendingHistoryFlush);
         pendingHistoryFlush = 0;
     }
-    if (requestId) await window.api.historyQueryStreamCancel({ requestId });
+    if (requestId) {
+        loading.value = false;
+        await window.api.historyQueryStreamCancel({ requestId });
+    }
 }
 
-async function loadHistoryPage(offset: number): Promise<HistoryMessage[] | null> {
-    const r = await window.api.historyQuery({
-        ...buildHistoryQueryOptions(queryLimit.value + 1, offset),
-        conditions: activeKeywordConditions()
-    });
-    if (!r.success || !r.data) {
-        toast.error('查询失败：' + (r.message || ''));
-        return null;
-    }
-    hasMoreHistory.value = r.data.length > queryLimit.value;
-    return r.data.slice(0, queryLimit.value);
+function resetSource(): void {
+    activeHistory.value = null;
+    rows.value = [];
+    importedRows.value = [];
+    importedName.value = '';
+    selectedTopic.value = null;
+    topicVisibleCount.value = TOPIC_BATCH;
+    detailVisibleCount.value = DETAIL_BATCH;
+    loadingMore.value = false;
+    historyHighlightMemo.clear();
+}
+
+function failQuery(message: string): void {
+    void cancelActiveHistoryStream().catch(() => {});
+    resetSource();
+    toast.error('查询失败：' + message);
 }
 
 async function query(): Promise<void> {
-    if (loading.value) return;
+    if (loading.value || replayBusy.value) return;
     if (scope.value === 'current' && !conn.selectedId) {
         toast.error('请先选择当前连接，或把连接范围改为“全部连接”');
         return;
     }
+    // 后续翻页、导出和重放只引用这次查询。编辑表单或切换连接不会改变旧结果的来源。
+    const connectionId = scope.value === 'current' ? conn.selectedId : null;
+    const label = connectionId ? `历史 · ${conn.selected?.name || connectionId}` : '历史 · 全部连接';
+    const now = Date.now();
+    const session = new HistoryWindow({
+        connectionId,
+        startTime: datetimeLocalToTs(startTime.value) || undefined,
+        endTime: Math.min(datetimeLocalToTs(endTime.value) || now, now),
+        conditions: activeKeywordConditions(),
+        order: historyOrder.value
+    }, label, queryLimit.value, async (options) => {
+        const result = await window.api.historyQuery(options);
+        if (!result.success || !result.data) throw new Error(result.message || '历史查询失败');
+        return result.data;
+    });
+    resetSource();
+    activeHistory.value = session;
     loading.value = true;
+    dataSource.value = 'history';
+    const requestId = nextHistoryStreamId();
+    activeHistoryStreamId = requestId;
     try {
-        await cancelActiveHistoryStream();
-        const requestId = nextHistoryStreamId();
-        activeHistoryStreamId = requestId;
-        hasMoreHistory.value = false;
-        rows.value = [];
-        resetHistoryGroupCache();
-        dataSource.value = 'history';
-        selectedTopic.value = null;
-        topicVisibleCount.value = TOPIC_BATCH;
         const r = await window.api.historyQueryStreamStart({
             requestId,
-            opts: {
-                ...buildHistoryQueryOptions(queryLimit.value + 1, 0),
-                conditions: activeKeywordConditions()
-            },
+            opts: session.query(0),
             chunkSize: HISTORY_STREAM_CHUNK_SIZE
         });
-        if (!r.success) {
-            activeHistoryStreamId = null;
-            loading.value = false;
-            toast.error('查询失败：' + (r.message || ''));
-        }
+        if (requestId === activeHistoryStreamId && !r.success) failQuery(r.message || '');
     } catch (error) {
-        activeHistoryStreamId = null;
-        loading.value = false;
-        toast.error('查询失败：' + ((error as Error).message || ''));
+        if (requestId === activeHistoryStreamId) failQuery((error as Error).message);
     }
 }
 
@@ -515,56 +437,18 @@ function pickQuick(q: Quick): void {
     q.apply();
 }
 
-function buildHistoryQueryOptions(limit: number, offset = 0) {
-    if (scope.value === 'current' && !conn.selectedId) throw new Error('未选择当前连接');
-    const st = datetimeLocalToTs(startTime.value);
-    const et = datetimeLocalToTs(endTime.value);
-    return {
-        connectionId: scope.value === 'current' ? conn.selectedId : null,
-        startTime: st || undefined,
-        endTime: et || undefined,
-        conditions: activeKeywordConditions(),
-        order: historyOrder.value,
-        limit,
-        offset
-    } as const;
-}
-
 function buildExportRequest(format: 'json' | 'zip'): HistoryExportRequest {
-    if (scope.value === 'current' && !conn.selectedId) throw new Error('未选择当前连接');
-    return {
-        format,
-        query: {
-            connectionId: scope.value === 'current' ? conn.selectedId : null,
-            startTime: datetimeLocalToTs(startTime.value) || undefined,
-            endTime: datetimeLocalToTs(endTime.value) || undefined
-        },
-        conditions: activeKeywordConditions()
-    };
+    const session = activeHistory.value;
+    if (!session) throw new Error('请先查询历史');
+    const { conditions, ...query } = session.snapshot;
+    return { format, query, conditions };
 }
 
-async function collectRowsForExport(): Promise<HistoryMessage[]> {
-    if (dataSource.value !== 'history') return displayRows.value;
-    const batchSize = 20_000;
-    const all: HistoryMessage[] = [];
-    let offset = 0;
-    while (true) {
-        const r = await window.api.historyQuery(buildHistoryQueryOptions(batchSize, offset));
-        if (!r.success || !r.data) {
-            throw new Error(r.message || '查询历史失败');
-        }
-        all.push(...r.data);
-        if (r.data.length < batchSize) break;
-        offset += r.data.length;
-    }
-    return all;
-}
-
-async function withExportRows(action: (rows: HistoryMessage[]) => Promise<void> | void): Promise<void> {
+async function withExportRows(action: (rows: ReplayMessage[]) => Promise<void> | void): Promise<void> {
     if (!displayRows.value.length) { toast.warning('没有结果可导出'); return; }
     exporting.value = true;
     try {
-        const exportRows = await collectRowsForExport();
+        const exportRows = importedRows.value;
         if (!exportRows.length) {
             toast.warning('没有结果可导出');
             return;
@@ -676,15 +560,7 @@ async function runNativeExport(format: 'json' | 'zip'): Promise<void> {
     }
 }
 
-function resetDetailWindow(): void {
-    detailVisibleCount.value = DETAIL_BATCH;
-    nextTick(() => {
-        const el = detailScrollEl.value;
-        if (el) el.scrollTop = 0;
-    });
-}
-
-function historyMessageKey(row: HistoryMessage): number {
+function historyMessageKey(row: DisplayMessage): number {
     const target = row as object;
     let key = historyRenderKeys.get(target);
     if (key == null) {
@@ -699,17 +575,23 @@ function loadMoreTopics(): void {
     topicVisibleCount.value = Math.min(grouped.value.length, topicVisibleCount.value + TOPIC_BATCH);
 }
 
-async function loadMoreHistory(): Promise<void> {
-    if (activeHistoryStreamId) return;
-    if (dataSource.value !== 'history' || loading.value || loadingMore.value || !hasMoreHistory.value) return;
+async function loadMoreHistory(previous = false): Promise<void> {
+    const session = activeHistory.value;
+    if (!session || loading.value || loadingMore.value || replayBusy.value) return;
+    if (previous ? !session.offset : !session.hasMore) return;
     loadingMore.value = true;
     try {
-        const page = await loadHistoryPage(rows.value.length);
-        if (!page) return;
-        appendHistoryRows(page);
-        if (!selectedTopic.value && rows.value.length) selectedTopic.value = rows.value[0].topic;
+        await session.move(previous);
+        if (session !== activeHistory.value) return;
+        rows.value = session.rows;
+        triggerRef(activeHistory);
+        if (!selectedTopic.value || !topicGroups.value.has(selectedTopic.value)) {
+            selectedTopic.value = rows.value[0]?.topic ?? null;
+        }
+    } catch (error) {
+        if (session === activeHistory.value) toast.error((error as Error).message);
     } finally {
-        loadingMore.value = false;
+        if (session === activeHistory.value) loadingMore.value = false;
     }
 }
 
@@ -718,103 +600,105 @@ function loadMoreDetail(): void {
     detailVisibleCount.value = Math.min(detail.value.length, detailVisibleCount.value + DETAIL_BATCH);
 }
 
-async function onTopicScroll(): Promise<void> {
-    const el = topicScrollEl.value;
-    if (!el) return;
-    if (el.scrollTop + el.clientHeight < el.scrollHeight - 160) return;
-    loadMoreTopics();
-    await loadMoreHistory();
+function historyTopicKey(group: TopicGroup): string { return group.topic; }
+function estimateTopic(group: TopicGroup): number { return 36 + 18 * Math.ceil(group.topic.length / 32); }
+function estimateMessage(row: DisplayMessage): number { return 40 + 18 * Math.max(1, Math.ceil(row.payload.length / 100)); }
+
+type ScrollMetrics = { scrollTop: number; clientHeight: number; scrollHeight: number };
+let topicScrollIntent = false;
+let detailScrollIntent = false;
+
+function onTopicScroll(el: ScrollMetrics): void {
+    if (!topicScrollIntent || el.scrollTop + el.clientHeight < el.scrollHeight - 160) return;
+    topicScrollIntent = false;
+    if (visibleTopics.value.length < grouped.value.length) loadMoreTopics();
+    else void loadMoreHistory();
 }
 
-async function onDetailScroll(): Promise<void> {
-    const el = detailScrollEl.value;
-    if (!el) return;
-    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 160) {
-        loadMoreDetail();
-        if (visibleDetail.value.length >= detail.value.length) await loadMoreHistory();
-    }
-}
-
-async function startReplayRows(sourceName: string, replayRows: ReplayMessage[]): Promise<void> {
-    if (!conn.selectedId) {
-        toast.error('请先选择目标连接');
-        return;
-    }
-    if (conn.selectedState !== 'connected') {
-        toast.error('目标连接未连接，无法真实重放');
-        return;
-    }
-    if (!replayRows.length) {
-        toast.warning('没有可回放的数据');
-        return;
-    }
-    try {
-        replaySourceRows.value = replayRows.map((row) => ({
-            connectionId: conn.selectedId || 'replay',
-            topic: row.topic,
-            payload: row.payload,
-            time: row.time
-        }));
-        selectedTopic.value = replaySourceRows.value[0]?.topic ?? null;
-        await replay.start(sourceName, {
-            connectionId: conn.selectedId,
-            rows: replayRows,
-            speed: replaySpeed.value,
-            loop: replayLoop.value,
-            timestampRewrite: replayRewriteTimestamps.value ? 'on' : 'off'
-        });
-    } catch (error) {
-        toast.error((error as Error).message || '回放启动失败');
-    }
-}
-
-async function replayHistoryRows(): Promise<void> {
-    await startReplayRows('历史查询结果', replayRowsFromHistory(rows.value, replayQos.value, replayRetain.value));
-}
-
-function openImport(): void {
-    fileInput.value?.click();
+function onDetailScroll(el: ScrollMetrics): void {
+    if (!detailScrollIntent || el.scrollTop + el.clientHeight < el.scrollHeight - 160) return;
+    detailScrollIntent = false;
+    if (visibleDetail.value.length < detail.value.length) loadMoreDetail();
+    else void loadMoreHistory();
 }
 
 async function onImportChange(event: Event): Promise<void> {
     const input = event.target as HTMLInputElement;
     const file = input.files?.[0];
-    if (!file) return;
-    await cancelActiveHistoryStream();
+    input.value = '';
+    if (!file || replayBusy.value) return;
+    importing.value = true;
+    // 导入开始就丢弃之前的来源；取消、解析失败都不允许回退到旧的历史或文件。
+    resetSource();
+    dataSource.value = 'imported';
     try {
-        importedRows.value = await parseReplayFile(file);
-        importedHistoryRows.value = importedRows.value.map((row) => ({
-            connectionId: 'imported',
-            topic: row.topic,
-            payload: row.payload,
-            time: row.time
-        }));
+        await cancelActiveHistoryStream();
+        const parsed = await parseReplayFile(file);
+        importedRows.value = parsed;
         importedName.value = file.name;
-        resetHistoryGroupCache();
-        dataSource.value = 'imported';
-        hasMoreHistory.value = false;
-        selectedTopic.value = importedHistoryRows.value[0]?.topic ?? null;
-        toast.success(`已导入 ${importedRows.value.length} 条回放数据`);
+        selectedTopic.value = parsed[0]?.topic ?? null;
+        toast.success(`已导入 ${parsed.length} 条回放数据`);
     } catch (error) {
-        importedRows.value = [];
-        importedHistoryRows.value = [];
-        importedName.value = '';
+        resetSource();
         toast.error((error as Error).message || '导入失败');
     } finally {
-        input.value = '';
+        importing.value = false;
     }
-}
-
-async function replayImportedRows(): Promise<void> {
-    await startReplayRows(importedName.value || '导入文件', importedRows.value);
 }
 
 async function replayPreferredRows(): Promise<void> {
-    if (dataSource.value === 'imported' && importedRows.value.length) {
-        await replayImportedRows();
-        return;
+    const connectionId = conn.selectedId;
+    if (!canStartReplay.value || !connectionId) return;
+    const session = activeHistory.value;
+    const source = dataSource.value;
+    const count = replayCount.value;
+    const sourceName = dataSourceLabel.value;
+    const options = {
+        connectionId, speed: replaySpeed.value, loop: replayLoop.value,
+        timestampRewrite: replayRewriteTimestamps.value ? 'on' as const : 'off' as const
+    };
+    const qos = replayQos.value;
+    const retain = replayRetain.value;
+    preparingReplay.value = true;
+    // 回读期间即使从 A 切到 B 再切回 A，也必须重新发起。开始后固定目的连接，断线不跨会话续发。
+    let interrupted = false;
+    const stopSelectionWatch = watch(() => conn.selectedId, () => {
+        if (!replay.state.running) interrupted = true;
+    }, { flush: 'sync' });
+    const stopTargetWatch = watch(() => conn.states[connectionId]?.state, (state) => {
+        if (state === 'connected') return;
+        interrupted = true;
+        if (replay.state.running) {
+            replay.stop();
+            toast.warning('重放目标已断开，已停止后续发送');
+        }
+    }, { flush: 'sync' });
+    try {
+        if (source === 'history' && !session) throw new Error('请重新查询历史');
+        const messages = source === 'imported' ? importedRows.value
+            : replayRowsFromHistory(await session!.replayRows(), qos, retain);
+        if (session !== activeHistory.value || dataSource.value !== source || !messages.length || messages.length !== count) {
+            throw new Error('数据来源已变化，请重新检查重放内容');
+        }
+        if (interrupted || conn.selectedId !== connectionId || conn.selectedState !== 'connected') {
+            throw new Error('目标连接已变化，已取消重放');
+        }
+        if (source === 'history' && session!.snapshot.connectionId !== connectionId) {
+            const target = conn.selected?.name || connectionId;
+            const sourceId = session!.snapshot.connectionId || '全部';
+            if (!confirm(`确认将「${sourceName}」（${sourceId}）中已加载的 ${messages.length} 条消息真实发布到「${target}」（${connectionId}）？`)) return;
+        }
+        replaySourceRows.value = messages;
+        selectedTopic.value = messages[0].topic;
+        await replay.start(sourceName, { ...options, rows: messages });
+    } catch (error) {
+        toast.error((error as Error).message || '回放启动失败');
+    } finally {
+        stopSelectionWatch();
+        stopTargetWatch();
+        replaySourceRows.value = [];
+        preparingReplay.value = false;
     }
-    await replayHistoryRows();
 }
 
 onMounted(init);
@@ -857,9 +741,11 @@ function finishHistoryStream(done: HistoryQueryDone): void {
     flushPendingHistoryRows();
     activeHistoryStreamId = null;
     loading.value = false;
-    hasMoreHistory.value = rows.value.length > queryLimit.value;
-    if (hasMoreHistory.value) rows.value = rows.value.slice(0, queryLimit.value);
-    rebuildHistoryGroupCache();
+    const session = activeHistory.value;
+    if (!session) return;
+    session.first(rows.value);
+    rows.value = session.rows;
+    triggerRef(activeHistory);
     selectedTopic.value = rows.value.length > 0 ? rows.value[0].topic : null;
     if (rows.value.length === 0) toast.info('无匹配结果');
     else toast.success(hasMoreHistory.value ? `已加载 ${rows.value.length} 条，向下滚动继续加载` : `找到 ${rows.value.length} 条`);
@@ -869,14 +755,7 @@ const offHistoryQueryDone = window.api.onHistoryQueryDone(finishHistoryStream);
 
 const offHistoryQueryError = window.api.onHistoryQueryError((error) => {
     if (error.requestId !== activeHistoryStreamId) return;
-    activeHistoryStreamId = null;
-    pendingHistoryRows = [];
-    if (pendingHistoryFlush) {
-        window.clearTimeout(pendingHistoryFlush);
-        pendingHistoryFlush = 0;
-    }
-    loading.value = false;
-    toast.error('查询失败：' + error.message);
+    failQuery(error.message);
 });
 
 onBeforeUnmount(() => {
@@ -890,7 +769,10 @@ onBeforeUnmount(() => {
 
 watch(
     () => [selectedTopic.value, replay.state.running, dataSource.value] as const,
-    () => resetDetailWindow(),
+    () => {
+        detailVisibleCount.value = DETAIL_BATCH;
+        detailScrollIntent = false;
+    },
     { flush: 'post' }
 );
 
@@ -899,7 +781,7 @@ watch(
     (running) => {
         if (running) return;
         replaySourceRows.value = [];
-        const sourceRows = dataSource.value === 'imported' ? importedHistoryRows.value : rows.value;
+        const sourceRows = dataSource.value === 'imported' ? importedRows.value : rows.value;
         selectedTopic.value = sourceRows[0]?.topic ?? null;
     }
 );
@@ -951,7 +833,7 @@ watch(
                         </select>
                     </div>
                     <div class="field">
-                        <label>结果上限</label>
+                        <label>每页条数</label>
                         <select v-model.number="queryLimit" @keydown.enter="query">
                             <option :value="500">500</option>
                             <option :value="1000">1,000</option>
@@ -960,7 +842,7 @@ watch(
                             <option :value="10000">10,000</option>
                         </select>
                     </div>
-                    <button class="btn btn-primary query-btn" :disabled="loading" @click="query">
+                    <button class="btn btn-primary query-btn" :disabled="loading || replayBusy" @click="query">
                         {{ loading ? '查询中...' : '查询' }}
                     </button>
                 </div>
@@ -1003,8 +885,10 @@ watch(
             <div v-if="shortKeywordRangeHint" class="query-note warn">
                 {{ shortKeywordRangeHint }}
             </div>
-            <div v-if="(hasMoreHistory || loadingMore) && !loading" class="query-note">
-                {{ loadingMore ? '正在加载更多历史结果...' : `已加载 ${rows.length.toLocaleString()} 条，继续向下滚动可加载更多。` }}
+            <div v-if="activeHistory?.loaded && !loading" class="query-note">
+                <span>当前显示第 {{ activeHistory.offset + 1 }}–{{ activeHistory.end }} 条，累计已加载 {{ activeHistory.loaded }} 条。编辑条件后请重新查询。</span>
+                <button v-if="activeHistory.offset" class="btn btn-mini" :disabled="loadingMore || replayBusy" @click="loadMoreHistory(true)">上一页</button>
+                <button v-if="hasMoreHistory" class="btn btn-mini" :disabled="loadingMore || replayBusy" @click="loadMoreHistory()">下一页</button>
             </div>
 
             <div class="replay-panel">
@@ -1046,7 +930,7 @@ watch(
                                 时间戳→当前
                                 <span
                                     class="help-dot"
-                                    title="仅对合法 JSON 生效：把 payload 里像 Unix 时间戳的数字改成发送当下的时间。毫秒级(≥1e12)改为当前毫秒，秒级(1e9~1e12)改为当前秒。"
+                                    title="仅改写文本 JSON 中形似 Unix 时间戳的数字。二进制消息按原字节发送。"
                                 >?</span>
                             </span>
                             <label class="switch" :title="replayRewriteTimestamps ? '已开启' : '已关闭'">
@@ -1063,12 +947,12 @@ watch(
                         </div>
                     </div>
                     <div class="replay-actions">
-                        <button class="btn" :disabled="replay.state.running" @click="openImport">导入文件</button>
+                        <button class="btn" :disabled="replayBusy" @click="fileInput?.click()">导入文件</button>
                         <button
                             class="btn btn-primary replay-start"
-                            :disabled="(!rows.length && !importedRows.length) || !canReplayToMqtt || replay.state.running"
+                            :disabled="!canStartReplay"
                             @click="replayPreferredRows"
-                        >开始重放</button>
+                        >{{ preparingReplay && !replay.state.running ? '核对数据中…' : '开始重放' }}</button>
                         <button class="btn btn-warning" :disabled="!replay.state.running" @click="replay.togglePause()">
                             {{ replay.state.paused ? '继续' : '暂停' }}
                         </button>
@@ -1100,31 +984,29 @@ watch(
                             <option value="count">消息量</option>
                         </select>
                     </div>
-                    <div ref="topicScrollEl" class="scroll-area" @scroll.passive="onTopicScroll">
-                        <div class="t-list">
-                            <div
-                                v-for="g in visibleTopics"
-                                :key="g.topic"
-                                class="t-item"
-                                :class="{ active: selectedTopic === g.topic }"
-                                @click="selectedTopic = g.topic"
-                            >
+                    <DynamicVirtualList
+                        :items="visibleTopics"
+                        :item-key="historyTopicKey"
+                        :estimate-size="estimateTopic"
+                        :reset-key="topicSort"
+                        @user-interaction="topicScrollIntent = $event !== 'toward-start'"
+                        @scroll="onTopicScroll"
+                    >
+                        <template #default="{ item: g }">
+                            <div class="t-item" :class="{ active: selectedTopic === g.topic }" @click="selectedTopic = g.topic">
                                 <div class="t-name" v-html="highlightHistory(g.topic)"></div>
                                 <div class="t-meta">
                                     <span class="count">{{ g.items.length }} 条</span>
                                     <span class="ago">{{ shortTime(g.lastTime) }}</span>
                                 </div>
                             </div>
-                            <button
-                                v-if="visibleTopics.length < grouped.length || hasMoreHistory"
-                                class="load-more-btn"
-                                :disabled="loadingMore"
-                                @click="loadMoreTopics(); loadMoreHistory()"
-                            >{{ loadingMore ? '加载中...' : '加载更多' }}</button>
-                        </div>
-                    </div>
+                        </template>
+                        <template #after>
+                            <button v-if="visibleTopics.length < grouped.length" class="load-more-btn" @click="loadMoreTopics">加载更多主题</button>
+                            <button v-else-if="hasMoreHistory && !replayBusy" class="load-more-btn" :disabled="loadingMore" @click="loadMoreHistory()">加载更多</button>
+                        </template>
+                    </DynamicVirtualList>
                 </div>
-
                 <div class="topic-detail">
                     <div class="t-head">
                         <template v-if="selectedTopic">
@@ -1133,28 +1015,34 @@ watch(
                         </template>
                         <span v-else class="sub-empty">请从左侧选择主题</span>
                     </div>
-                    <div v-if="selectedTopic" ref="detailScrollEl" class="scroll-area" @scroll.passive="onDetailScroll">
-                        <div v-if="detail.length === 0" class="empty small">该主题无匹配消息</div>
-                        <div v-else class="msg-list">
+                    <DynamicVirtualList
+                        v-if="selectedTopic"
+                        :items="visibleDetail"
+                        :item-key="historyMessageKey"
+                        :estimate-size="estimateMessage"
+                        :reset-key="selectedTopic"
+                        empty="该主题无匹配消息"
+                        @user-interaction="detailScrollIntent = $event !== 'toward-start'"
+                        @scroll="onDetailScroll"
+                    >
+                        <template #default="{ item: m }">
                             <div
-                                v-for="m in visibleDetail"
-                                :key="historyMessageKey(m)"
-                                class="msg-card cv-auto"
+                                class="msg-card"
                                 @contextmenu.prevent="formatViewer.open({ topic: m.topic, time: m.time, raw: m.payload })"
                             >
                                 <div class="msg-head">
                                     <span class="time">{{ formatTime(m.time) }}</span>
+                                    <span v-if="m.payloadBase64 != null" class="msg-hint">二进制 · 按原字节重放</span>
                                     <span class="msg-hint">右键格式化</span>
                                 </div>
                                 <pre class="msg-body" v-html="highlightHistory(m.payload)"></pre>
                             </div>
-                            <button
-                                v-if="visibleDetail.length < detail.length"
-                                class="load-more-btn"
-                                @click="loadMoreDetail"
-                            >加载更多</button>
-                        </div>
-                    </div>
+                        </template>
+                        <template #after>
+                            <button v-if="visibleDetail.length < detail.length" class="load-more-btn" @click="loadMoreDetail">加载更多</button>
+                            <button v-else-if="hasMoreHistory && !replayBusy" class="load-more-btn" :disabled="loadingMore" @click="loadMoreHistory()">加载下一页</button>
+                        </template>
+                    </DynamicVirtualList>
                 </div>
             </div>
 
@@ -1680,25 +1568,6 @@ watch(
     font-weight: 400;
 }
 
-.scroll-area {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    overflow-x: hidden;
-}
-
-.cv-auto {
-    content-visibility: auto;
-    contain-intrinsic-size: auto 80px;
-}
-
-.t-list {
-    padding: 6px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-}
-
 .t-item {
     padding: 8px 10px;
     border-radius: 8px;
@@ -1744,14 +1613,8 @@ watch(
     }
 }
 
-.msg-list {
-    padding: 6px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-}
-
 .load-more-btn {
+    width: 100%;
     height: 34px;
     border: 1px dashed var(--border-strong);
     border-radius: 8px;

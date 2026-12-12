@@ -87,6 +87,8 @@ export interface ConnectPayload {
 }
 
 export interface PublishPayload {
+    /** 二进制重放时优先使用原始字节。 */
+    payloadBase64?: string;
     topic: string;
     payload: string;
     qos: 0 | 1 | 2;

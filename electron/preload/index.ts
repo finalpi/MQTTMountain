@@ -56,7 +56,7 @@ const api = {
     historyOpenExportDir: (filePath: string) => invoke('history:openExportDir', filePath),
 
     configRead: () => invoke<ConnectionsFile>('config:read'),
-    configWrite: (data: ConnectionsFile) => invoke('config:write', data),
+    configWrite: (data: ConnectionsFile, removeId?: string) => invoke('config:write', data, removeId),
 
     settingsGet: () => invoke<AppSettings>('settings:get'),
     settingsSet: (s: AppSettings) => invoke<{ needRestart: boolean }>('settings:set', s),
@@ -88,7 +88,7 @@ const api = {
     pluginUpdateFromGit: (pluginId: string) => invoke('plugin:updateFromGit', pluginId),
     pluginCheckUpdates: () => invoke<PluginUpdateInfo[]>('plugin:checkUpdates'),
     pluginDecode: (p: { topic: string; payload: string }) => invoke<DecodedResult | null>('plugin:decode', p),
-    pluginDecodeBatch: (items: { topic: string; payload: string }[]) =>
+    pluginDecodeBatch: (items: { topic: string; payload: string; time?: number }[]) =>
         invoke<(DecodedResult | null)[]>('plugin:decodeBatch', items),
     pluginTopicLabels: (topics: string[]) => invoke<Record<string, string>>('plugin:topicLabels', topics),
     pluginSenderParamAction: (p: {
@@ -104,13 +104,22 @@ const api = {
     pluginReadViewHtml: (p: { pluginId: string; viewId: string }) =>
         invoke<{ html: string; baseUrl: string }>('plugin:readViewHtml', p),
 
-    onMqttMessages: (cb: (batch: MqttMessage[]) => void) => {
-        const listener = (_e: IpcRendererEvent, batch: MqttMessage[]) => cb(batch);
+    onMqttMessages: (cb: (batch: MqttMessage[]) => void | Promise<void>) => {
+        const listener = async (_e: IpcRendererEvent, batch: MqttMessage[], id: number) => {
+            try { await cb(batch); } catch (error) {
+                console.error('[mqtt] 展示批次处理失败', error);
+            } finally { ipcRenderer.send('mqtt:received', id); }
+        };
         ipcRenderer.on('mqtt:messages', listener);
         return () => ipcRenderer.removeListener('mqtt:messages', listener);
     },
-    onMqttState: (cb: (p: { connectionId: string; state: string; message?: string }) => void) => {
-        const listener = (_e: IpcRendererEvent, p: { connectionId: string; state: string; message?: string }) => cb(p);
+    onMqttLoss: (cb: (p: { connectionId: string; dropped: number }) => void) => {
+        const listener = (_e: IpcRendererEvent, p: { connectionId: string; dropped: number }) => cb(p);
+        ipcRenderer.on('mqtt:loss', listener);
+        return () => ipcRenderer.removeListener('mqtt:loss', listener);
+    },
+    onMqttState: (cb: (p: { connectionId: string; state: string; reconnected?: boolean; message?: string }) => void) => {
+        const listener = (_e: IpcRendererEvent, p: { connectionId: string; state: string; reconnected?: boolean; message?: string }) => cb(p);
         ipcRenderer.on('mqtt:state', listener);
         return () => ipcRenderer.removeListener('mqtt:state', listener);
     },

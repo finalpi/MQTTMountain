@@ -1,5 +1,7 @@
 import JSZip from 'jszip';
-import type { HistoryMessage, MqttMessage } from '@shared/types';
+import type { HistoryMessage, MqttMessage, PayloadMetadata } from '@shared/types';
+
+type ExportMessage = Pick<HistoryMessage, 'topic' | 'payload' | 'time'> & PayloadMetadata;
 
 function triggerDownload(blob: Blob, filename: string): void {
     const a = document.createElement('a');
@@ -44,11 +46,13 @@ export function buildUniqueTopicEntryNames(topics: Iterable<string>): Map<string
 }
 
 /** MQTTX 兼容的单文件 JSON（字段：Receive Time / Topic / Payload / QoS / Retain） */
-export function exportMqttxJson(rows: { topic: string; payload: string; time: number }[], filename: string): void {
+export function exportMqttxJson(rows: ExportMessage[], filename: string): void {
     const list = rows.map((r) => ({
         createAt: r.time,
         Topic: r.topic,
         Payload: r.payload,
+        ...(r.payloadBase64 != null ? { PayloadBase64: r.payloadBase64, PayloadEncoding: r.payloadEncoding } : {}),
+        ...(r.payloadTruncated ? { PayloadTruncated: true } : {}),
         QoS: 0,
         Retain: false
     }));
@@ -56,12 +60,15 @@ export function exportMqttxJson(rows: { topic: string; payload: string; time: nu
     triggerDownload(blob, filename);
 }
 
-/** 分组 ZIP：每主题一个 .jsonl，仅 {time, topic, payload} */
-export async function exportGroupedZip(rows: { topic: string; payload: string; time: number }[], filename: string): Promise<void> {
+/** 分组 ZIP 每主题一个文件，二进制消息额外保留原始字节。 */
+export async function exportGroupedZip(rows: ExportMessage[], filename: string): Promise<void> {
     const zip = new JSZip();
     const groups = new Map<string, string[]>();
     for (const r of rows) {
-        const line = JSON.stringify({ time: r.time, topic: r.topic, payload: r.payload });
+        const line = JSON.stringify({
+            time: r.time, topic: r.topic, payload: r.payload,
+            payloadBase64: r.payloadBase64, payloadEncoding: r.payloadEncoding, payloadTruncated: r.payloadTruncated
+        });
         let arr = groups.get(r.topic);
         if (!arr) { arr = []; groups.set(r.topic, arr); }
         arr.push(line);

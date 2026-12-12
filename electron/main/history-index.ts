@@ -3,7 +3,7 @@ import { Worker } from 'node:worker_threads';
 import type { WebContents } from 'electron';
 import type { HistoryIndexProgress, HistoryIndexRequest, HistoryIndexResult } from '../../shared/types';
 import { scheduleHeavyJob } from './heavy-job-scheduler';
-import { closeAllLogDbsAsync, getHistoryIndexStatus, getLogRoot, pauseStorageWrites, resumeStorageWrites } from './storage';
+import { flushStorageAsync, getHistoryIndexStatus, getLogRoot, setManualIndexRunning } from './storage';
 
 interface WorkerMessage {
     type: 'progress' | 'done' | 'error';
@@ -23,15 +23,18 @@ export function readHistoryIndexStatus(req: HistoryIndexRequest = {}) {
 
 export async function buildHistoryIndex(sender: WebContents, req: HistoryIndexRequest = {}): Promise<HistoryIndexResult> {
     return await scheduleHeavyJob({ kind: 'exclusive', label: 'history-index', priority: 10 }, async () => {
-        pauseStorageWrites('history-index');
+        // 只处理开始时已关闭的分片，跨小时运行也不触碰刚写入的分片。
+        const closedBefore = Date.now();
         try {
-            await closeAllLogDbsAsync();
+            await flushStorageAsync();
+            await setManualIndexRunning(true);
 
             const workerPath = path.join(__dirname, 'history-index-worker.js');
             const worker = new Worker(workerPath, {
                 workerData: {
                     req,
-                    logRoot: getLogRoot()
+                    logRoot: getLogRoot(),
+                    closedBefore
                 }
             });
 
@@ -54,7 +57,7 @@ export async function buildHistoryIndex(sender: WebContents, req: HistoryIndexRe
                         processedMessages: msg.result.processedMessages,
                         percent: 100,
                         fts5Enabled: msg.result.fts5Enabled,
-                        message: `索引完成：${msg.result.processedMessages.toLocaleString()} 条消息`
+                        message: `已关闭分片索引完成：${msg.result.processedMessages.toLocaleString()} 条消息，当前小时继续写入`
                     });
                     resolve(msg.result);
                     return;
@@ -80,7 +83,7 @@ export async function buildHistoryIndex(sender: WebContents, req: HistoryIndexRe
                 void worker.terminate().catch(() => {});
             });
         } finally {
-            resumeStorageWrites('history-index');
+            await setManualIndexRunning(false);
         }
     }).promise;
 }

@@ -1,167 +1,157 @@
-import { reactive, watch } from 'vue';
+import { ref, shallowReactive } from 'vue';
 import { recordRendererPerf } from '@/utils/rendererPerf';
 
-/**
- * 插件 sender 参数输入的历史记忆。
- * - 按 paramKey 全局共享（比如所有 sender 的 `sn` 参数都共用一份 SN 列表）
- * - 每个 paramKey 至多保留 `MAX_PER_KEY` 条，LRU 剔除最旧
- * - 持久化到 localStorage
- *
- * 用法：
- *   const { remember, suggestionsFor } = useParamMemory();
- *   remember('sn', '8UUXNCJ00A0XWG');
- *   const list = suggestionsFor('sn');       // 供 datalist 使用
- */
-
-const STORAGE_KEY = 'mm_param_memory';
-const MAX_PER_KEY = 100;
 const MAX_KEYS = 300;
-const MAX_KEY_LENGTH = 200;
+const MAX_PER_KEY = 100;
 const MAX_VALUE_LENGTH = 4096;
+const MAX_BYTES = 512 * 1024;
+const SKIP = /^(tid|bid|ts|timestamp|now|password|access_key_secret|security_token|token|__proto__|constructor|prototype)$/i;
+const TELEMETRY = /^(airportPosition|airportProp|airportProps|liveVideoIds|payloadIndexes|cameraPayloadIndexes):/;
+type Values = Record<string, string[]>;
+const empty = (): Values => Object.create(null);
+const state = shallowReactive({ data: empty() });
+const revision = ref(0);
+let manual = empty();
+let scope = '';
+let dirty = false;
+let saveTimer: ReturnType<typeof setTimeout> | undefined;
+const order = new Set<string>();
+const times = new Map<string, number>();
 
-interface State {
-    data: Record<string, string[]>;
+function keyOf(key: string): string {
+    return typeof key === 'string' && key.length <= 200 && !SKIP.test(key.trim()) ? key.trim() : '';
 }
 
-function load(): State {
-    try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (raw) {
-            const d = JSON.parse(raw) as Record<string, string[]>;
-            const clean: Record<string, string[]> = {};
-            for (const k of Object.keys(d).slice(-MAX_KEYS)) {
-                if (!k || k.length > MAX_KEY_LENGTH) continue;
-                if (Array.isArray(d[k])) clean[k] = d[k]
-                    .filter((x) => typeof x === 'string' && x.length <= MAX_VALUE_LENGTH)
-                    .slice(0, MAX_PER_KEY);
-            }
-            return { data: clean };
-        }
-    } catch {}
-    return { data: {} };
-}
-
-const state = reactive<State>(load());
-const managedKeys = new Set<string>();
-const keyOrder = Object.keys(state.data);
-let suggestionsVersion = 0;
-
-function normalizeKey(key: unknown): string {
-    return typeof key === 'string' && key.length <= MAX_KEY_LENGTH ? key.trim() : '';
-}
-
-function touchKey(key: string): boolean {
-    let evictedAny = false;
-    const index = keyOrder.indexOf(key);
-    if (index >= 0) keyOrder.splice(index, 1);
-    keyOrder.push(key);
-    while (keyOrder.length > MAX_KEYS) {
-        const evicted = keyOrder.shift();
-        if (!evicted || evicted === key) continue;
-        delete state.data[evicted];
-        managedKeys.delete(evicted);
-        evictedAny = true;
-    }
-    return evictedAny;
-}
-
-watch(
-    () => state.data,
-    (v) => {
-        const startedAt = performance.now();
-        try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(v));
-        } catch {}
-        recordRendererPerf('param-memory.persist', performance.now() - startedAt, Object.keys(v).length);
-    },
-    { deep: true }
-);
-
-/** 哪些 key 不记忆（每次都该是新值，不该从历史挑） */
-const SKIP_KEYS = new Set(['tid', 'bid', 'ts', 'timestamp', 'now']);
-
-function remember(key: string, value: unknown): void {
-    key = normalizeKey(key);
-    if (!key || SKIP_KEYS.has(key.toLowerCase())) return;
-    if (value == null) return;
-    const s = String(value).trim();
-    if (!s || s.length > MAX_VALUE_LENGTH) return;
-    // 跳过看起来像 uuid / 时间戳的值
-    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return;
-    if (/^\d{12,}$/.test(s)) return;
-    const arr = state.data[key] ?? [];
-    if (managedKeys.has(key)) {
-        if (arr.includes(s)) {
-            if (touchKey(key)) suggestionsVersion++;
-            return;
-        }
-        touchKey(key);
-        state.data[key] = [...arr, s].slice(0, MAX_PER_KEY);
-        suggestionsVersion++;
-        return;
-    }
-    touchKey(key);
-    if (arr[0] === s) return;
-    const filtered = arr.filter((x) => x !== s);
-    filtered.unshift(s);
-    state.data[key] = filtered.slice(0, MAX_PER_KEY);
-    suggestionsVersion++;
-}
-
-function suggestionsFor(key: string): string[] {
-    key = normalizeKey(key);
-    if (!key) return [];
-    return state.data[key] ?? [];
-}
-
-function forgetKey(key: string): void {
-    key = normalizeKey(key);
-    const existed = Object.prototype.hasOwnProperty.call(state.data, key);
-    delete state.data[key];
-    managedKeys.delete(key);
-    const index = keyOrder.indexOf(key);
-    if (index >= 0) keyOrder.splice(index, 1);
-    if (existed) suggestionsVersion++;
-}
-
-function forgetValue(key: string, value: string): void {
-    const arr = state.data[key];
-    if (!arr) return;
-    const next = arr.filter((x) => x !== value);
-    if (next.length === arr.length) return;
-    state.data[key] = next;
-    suggestionsVersion++;
-}
-
-function replaceKey(key: string, values: unknown[]): void {
-    key = normalizeKey(key);
-    if (!key || SKIP_KEYS.has(key.toLowerCase())) return;
-    managedKeys.add(key);
-    const evicted = touchKey(key);
-    const clean: string[] = [];
-    const seen = new Set<string>();
+function clean(values: unknown[]): string[] {
+    const result = new Set<string>();
     for (const value of values) {
         if (value == null) continue;
         const text = String(value).trim();
-        if (!text || text.length > MAX_VALUE_LENGTH || seen.has(text)) continue;
-        seen.add(text);
-        clean.push(text);
-        if (clean.length >= MAX_PER_KEY) break;
+        if (text && text.length <= MAX_VALUE_LENGTH) result.add(text);
+        if (result.size >= MAX_PER_KEY) break;
     }
+    return [...result];
+}
+
+// 高频遥测只在当前连接的内存中保留，手工参数独立保存。旧全局记录没有来源，不能自动带入任一连接。
+function setConnection(id: string | null, reset = false): void {
+    const next = id ? 'mm_param_memory.v2:' + id : '';
+    if (!reset && next === scope) return;
+    flush();
+    scope = next;
+    order.clear();
+    times.clear();
+    manual = empty();
+    if (scope) {
+        try {
+            const stored = JSON.parse(localStorage.getItem(scope) || '{}');
+            for (const raw of Object.keys(stored).slice(-MAX_KEYS)) {
+                const key = keyOf(raw);
+                if (!key || TELEMETRY.test(key) || !Array.isArray(stored[raw])) continue;
+                manual[key] = clean(stored[raw]);
+                order.add(key);
+            }
+        } catch { /* 旧记录损坏不阻塞连接 */ }
+    }
+    state.data = Object.assign(empty(), manual);
+    revision.value++;
+}
+
+function flush(): void {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = undefined;
+    if (!dirty || !scope) return;
+    const started = performance.now();
+    dirty = false;
+    try {
+        const bounded = empty();
+        let bytes = 0;
+        for (const key of Object.keys(manual).reverse()) {
+            bytes += (key.length + manual[key].reduce((sum, value) => sum + value.length + 3, 0)) * 2;
+            if (bytes > MAX_BYTES) break;
+            bounded[key] = manual[key];
+        }
+        localStorage.setItem(scope, JSON.stringify(bounded));
+    } catch { console.warn('[params] 参数历史保存失败'); }
+    recordRendererPerf('param-memory.persist', performance.now() - started, Object.keys(manual).length);
+}
+
+function scheduleSave(): void {
+    dirty = true;
+    if (!saveTimer) saveTimer = setTimeout(flush, 350);
+}
+if (typeof window !== 'undefined') window.addEventListener?.('pagehide', flush);
+
+function update(key: string, values: string[]): void {
     const previous = state.data[key] ?? [];
-    const changed = previous.length !== clean.length || previous.some((value, index) => value !== clean[index]);
-    if (changed) state.data[key] = clean;
-    if (changed || evicted) suggestionsVersion++;
+    if (previous.length === values.length && previous.every((v, i) => v === values[i])) return;
+    order.delete(key);
+    order.add(key);
+    state.data[key] = values;
+    while (order.size > MAX_KEYS) {
+        const oldest = order.values().next().value!;
+        order.delete(oldest);
+        times.delete(oldest);
+        delete state.data[oldest];
+    }
+    revision.value++;
+}
+
+function remember(key: string, value: unknown): void {
+    key = keyOf(key);
+    if (!key || TELEMETRY.test(key)) return;
+    const [v] = clean([value]);
+    if (!v || /^\d{12,}$/.test(v) || /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(v)) return;
+    if (manual[key]?.[0] !== v) {
+        const values = clean([v, ...(manual[key] || [])]);
+        delete manual[key];
+        manual[key] = values;
+        const keys = Object.keys(manual);
+        if (keys.length > MAX_KEYS) delete manual[keys[0]];
+        scheduleSave();
+    }
+    update(key, clean([v, ...(state.data[key] || [])]));
+}
+
+function rememberLive(key: string, value: string | string[], time: number): void {
+    key = keyOf(key);
+    if (!key) return;
+    const values = clean(Array.isArray(value) ? value : [value]);
+    if (!values.length) return;
+    if (TELEMETRY.test(key)) {
+        if ((times.get(key) ?? 0) > time) return;
+        times.set(key, time);
+        update(key, values);
+    } else {
+        const existing = state.data[key] ?? [];
+        if (values.every(v => existing.includes(v))) return;
+        update(key, clean([...values, ...existing]));
+    }
+}
+
+function suggestionsFor(key: string): string[] {
+    void revision.value;
+    return state.data[keyOf(key)] ?? [];
+}
+function replaceKey(key: string, values: unknown[]): void {
+    key = keyOf(key);
+    if (key) update(key, clean(values));
+}
+function forgetKey(key: string): void {
+    delete manual[key];
+    delete state.data[key];
+    times.delete(key);
+    order.delete(key);
+    revision.value++;
+    scheduleSave();
+}
+function forgetValue(key: string, value: string): void {
+    if (manual[key]) manual[key] = manual[key].filter(x => x !== value);
+    update(key, suggestionsFor(key).filter(x => x !== value));
+    scheduleSave();
 }
 
 export function useParamMemory() {
-    return {
-        remember,
-        suggestionsFor,
-        forgetKey,
-        forgetValue,
-        replaceKey,
-        state,
-        get version() { return suggestionsVersion; }
-    };
+    return { remember, rememberLive, suggestionsFor, forgetKey, forgetValue, replaceKey, setConnection, state,
+        get version() { return revision.value; } };
 }

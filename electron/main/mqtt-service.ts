@@ -12,6 +12,7 @@ import { writeDiagnosticLog } from './diagnostics';
 import { decodePayloadView } from './payload-codec';
 import {
     enqueueMessage,
+    flushStorageAsync,
     getStorageDiagnosticsAsync,
     isStorageBackpressured,
     setStoragePressureListener
@@ -30,6 +31,8 @@ interface ConnectionCtx {
     client: MqttClient;
     disabledTopics: Set<string>;
     closing: boolean;
+    pendingBytes: number;
+    pendingCount: number;
     msgCount: number;
     droppedMessages: number;
 }
@@ -37,6 +40,12 @@ interface ConnectionCtx {
 const MESSAGE_PROCESS_INTERVAL_MS = 8;
 const MESSAGE_PROCESS_BATCH = 1000;
 const MESSAGE_PROCESS_QUEUE_HARD = 100_000;
+const MESSAGE_QUEUE_BYTES = 64 * 1024 * 1024;
+const MESSAGE_BATCH_BYTES = 4 * 1024 * 1024;
+
+function incomingCost(topic: string, payload: Buffer): number {
+    return payload.length + 2 * topic.length + 128;
+}
 const MQTT_OPERATION_TIMEOUT_MS = Math.max(50, Number(process.env.MQTTMOUNTAIN_OPERATION_TIMEOUT_MS) || 10_000);
 // 部分现场 Broker/四层代理约 20 秒未收到客户端上行包就会断链。
 // MQTT.js 默认 60 秒保活会导致连接周期性进入 reconnecting，缩短后提前发送 PINGREQ。
@@ -48,7 +57,9 @@ export class MqttService {
     private seq = 0;
     private getWin: () => BrowserWindow | null;
     private shuttingDown = false;
-    private messageQueue: QueuedMqttMessage[] = [];
+    private messageQueue: Array<QueuedMqttMessage | undefined> = [];
+    private queuedBytes = 0;
+    private lastLossNotice = 0;
     private messageQueueHead = 0;
     private messageQueueTimer: NodeJS.Timeout | null = null;
     private diagnosticsTimer: NodeJS.Timeout | null = null;
@@ -67,6 +78,7 @@ export class MqttService {
      * —— 否则调用方紧跟着发 subscribe 会因 `client.connected=false` 全部失败。
      */
     connect(p: ConnectPayload): Promise<ApiResult> {
+        if (this.shuttingDown) return Promise.resolve({ success: false, message: '程序正在关闭' });
         return new Promise((resolve) => {
             let settled = false;
             const settle = (r: ApiResult) => {
@@ -83,6 +95,8 @@ export class MqttService {
                 const opts: IClientOptions = {
                     clientId: p.clientId,
                     clean: true,
+                    // 应用按当前配置重新订阅并核验 SUBACK，避免客户端又恢复旧的订阅。
+                    resubscribe: false,
                     keepalive: MQTT_KEEPALIVE_SECONDS,
                     connectTimeout: 5000,
                     reconnectPeriod: 4000,
@@ -103,6 +117,8 @@ export class MqttService {
                     client,
                     disabledTopics: new Set(p.disabledTopics || []),
                     closing: false,
+                    pendingBytes: 0,
+                    pendingCount: 0,
                     msgCount: 0,
                     droppedMessages: 0
                 };
@@ -122,7 +138,7 @@ export class MqttService {
                 let initialConnect = true;
                 client.on('connect', () => {
                     if (ctx.closing || this.conns.get(p.connectionId) !== ctx) return;
-                    this.sendState(p.connectionId, 'connected');
+                    this.sendState(p.connectionId, 'connected', undefined, !initialConnect);
                     if (initialConnect) {
                         initialConnect = false;
                         clearTimeout(hardTimeout);
@@ -283,7 +299,12 @@ export class MqttService {
                 });
                 finish({ success: false, message: '发布超时，Broker 是否收到消息未知' });
             }, MQTT_OPERATION_TIMEOUT_MS);
-            ctx.client.publish(p.topic, p.payload, { qos: p.qos, retain: p.retain }, (err) => {
+            const body = p.payloadBase64 == null ? p.payload : Buffer.from(p.payloadBase64, 'base64');
+            if (typeof body !== 'string' && body.toString('base64') !== p.payloadBase64) {
+                finish({ success: false, message: '原始二进制载荷无效' });
+                return;
+            }
+            ctx.client.publish(p.topic, body, { qos: p.qos, retain: p.retain }, (err) => {
                 if (err) finish({ success: false, message: err.message });
                 else finish({ success: true });
             });
@@ -311,24 +332,28 @@ export class MqttService {
     private enqueueIncomingMessage(ctx: ConnectionCtx, connectionId: string, topic: string, payload: Buffer): void {
         const receivedAt = Date.now();
         if (this.shuttingDown || ctx.closing || ctx.disabledTopics.has(topic)) return;
-        if (this.storageBackpressured) {
+        // 短时存储背压先在有界入站队列缓冲，不挤掉其他连接已接收的数据。
+        const bytes = incomingCost(topic, payload);
+        const count = this.queuedMessageCount();
+        const overShare = this.conns.size > 1 && (
+            (this.queuedBytes >= MESSAGE_QUEUE_BYTES * 0.75 && ctx.pendingBytes > MESSAGE_QUEUE_BYTES / 2) ||
+            (count >= MESSAGE_PROCESS_QUEUE_HARD * 0.75 && ctx.pendingCount > MESSAGE_PROCESS_QUEUE_HARD / 2)
+        );
+        if (overShare || this.queuedBytes + bytes > MESSAGE_QUEUE_BYTES || count >= MESSAGE_PROCESS_QUEUE_HARD) {
             ctx.droppedMessages++;
-            if (ctx.droppedMessages === 1 || ctx.droppedMessages % 5000 === 0) {
-                writeDiagnosticLog('[storage] mqtt message skipped during backpressure', {
-                    connectionId,
-                    droppedMessages: ctx.droppedMessages,
-                    topic
-                });
+            if (ctx.droppedMessages === 1 || receivedAt - this.lastLossNotice > 10_000) {
+                this.lastLossNotice = receivedAt;
+                writeDiagnosticLog('[mqtt] message queue overflow', { connectionId, bytes, ...this.diagnosticsSnapshot() });
+                const win = this.getWin();
+                if (win && !win.isDestroyed()) {
+                    win.webContents.send('mqtt:loss', { connectionId, dropped: ctx.droppedMessages });
+                }
             }
             return;
         }
-        if (this.queuedMessageCount() >= MESSAGE_PROCESS_QUEUE_HARD) {
-            const dropped = this.dropQueuedMessages(Math.ceil(MESSAGE_PROCESS_QUEUE_HARD * 0.1));
-            ctx.droppedMessages += dropped;
-            const snapshot = this.diagnosticsSnapshot();
-            console.warn(`[mqtt][${connectionId}] 入站消息积压超限，已丢弃 ${dropped} 条，避免主进程卡死`);
-            writeDiagnosticLog('[mqtt] message queue overflow', { connectionId, dropped, ...snapshot });
-        }
+        this.queuedBytes += bytes;
+        ctx.pendingBytes += bytes;
+        ctx.pendingCount++;
         this.messageQueue.push({ ctx, connectionId, topic, payload: Buffer.from(payload), receivedAt });
         this.scheduleMessageProcessing();
     }
@@ -349,13 +374,6 @@ export class MqttService {
             : Math.min(beforeFutureMessages, oldestQueued - 1);
     }
 
-    private dropQueuedMessages(count: number): number {
-        const dropped = Math.min(count, this.queuedMessageCount());
-        this.messageQueueHead += dropped;
-        this.compactMessageQueueIfNeeded();
-        return dropped;
-    }
-
     private compactMessageQueueIfNeeded(): void {
         if (this.messageQueueHead === 0) return;
         if (this.messageQueueHead >= this.messageQueue.length) {
@@ -370,7 +388,7 @@ export class MqttService {
     }
 
     private scheduleMessageProcessing(): void {
-        if (this.messageQueueTimer || this.shuttingDown) return;
+        if (this.messageQueueTimer || this.shuttingDown || this.storageBackpressured) return;
         this.messageQueueTimer = setTimeout(() => {
             this.messageQueueTimer = null;
             this.processMessageQueue();
@@ -379,13 +397,22 @@ export class MqttService {
 
     private processMessageQueue(): void {
         if (isStorageBackpressured()) return;
+        let processedBytes = 0;
         const batchSize = Math.min(MESSAGE_PROCESS_BATCH, this.queuedMessageCount());
         for (let i = 0; i < batchSize; i++) {
             if (isStorageBackpressured()) break;
-            const item = this.messageQueue[this.messageQueueHead++];
-            if (!item) break;
+            if (processedBytes >= MESSAGE_BATCH_BYTES) break;
+            const index = this.messageQueueHead++;
+            const item = this.messageQueue[index];
+            this.messageQueue[index] = undefined;
+            if (!item) continue;
             const { ctx, connectionId, topic, payload, receivedAt } = item;
-            if (this.shuttingDown || ctx.closing || ctx.disabledTopics.has(topic)) continue;
+            const bytes = incomingCost(topic, payload);
+            processedBytes += bytes;
+            this.queuedBytes -= bytes;
+            ctx.pendingBytes -= bytes;
+            ctx.pendingCount--;
+            // 以接收时的开关为准，断开不应作废已接收但还未写入的消息。
             const payloadView = decodePayloadView(payload);
             const text = payloadView.text;
             const now = receivedAt;
@@ -408,7 +435,7 @@ export class MqttService {
                 time: now,
                 seq: ++this.seq
             };
-            this.ipcQueue.enqueue(msg);
+            if (!ctx.closing && !this.shuttingDown && this.conns.get(connectionId) === ctx) this.ipcQueue.enqueue(msg);
             ctx.msgCount++;
             if (ctx.msgCount <= 3 || ctx.msgCount % 5000 === 0) {
                 const dropped = ctx.droppedMessages ? `, dropped=${ctx.droppedMessages}` : '';
@@ -431,7 +458,9 @@ export class MqttService {
         return {
             activeConnections: this.conns.size,
             messageQueue: this.queuedMessageCount(),
+            queuedBytes: this.queuedBytes,
             ipcQueue: this.ipcQueue.size(),
+            ipc: this.ipcQueue.stats(),
             rssMb: Math.round(mem.rss / 1024 / 1024),
             heapUsedMb: Math.round(mem.heapUsed / 1024 / 1024),
             externalMb: Math.round(mem.external / 1024 / 1024),
@@ -464,17 +493,34 @@ export class MqttService {
         }, 60_000);
     }
 
-    private sendState(connectionId: string, state: string, message?: string): void {
+    private sendState(connectionId: string, state: string, message?: string, reconnected = false): void {
         const win = this.getWin();
         if (!win || win.isDestroyed()) return;
-        win.webContents.send('mqtt:state', { connectionId, state, message });
+        win.webContents.send('mqtt:state', { connectionId, state, message, reconnected });
     }
 
     flush(): void {
         this.ipcQueue.flush();
     }
 
-    shutdown(): void {
+    acknowledgeDisplay(id: number): void { this.ipcQueue.acknowledge(id); }
+    resetConsumer(): void { this.ipcQueue.resetConsumer(); }
+
+    async drainIncoming(): Promise<void> {
+        // 冻结本次要等待的边界。其他连接仍在收包时不无限等待新消息。
+        const target = this.seq + this.queuedMessageCount();
+        while (this.seq < target && this.queuedMessageCount()) {
+            if (isStorageBackpressured()) {
+                await flushStorageAsync();
+                if (isStorageBackpressured()) await new Promise(resolve => setTimeout(resolve, 25));
+            } else {
+                this.processMessageQueue();
+                if (this.queuedMessageCount()) await new Promise<void>(resolve => setImmediate(resolve));
+            }
+        }
+    }
+
+    async shutdown(): Promise<void> {
         this.shuttingDown = true;
         setStoragePressureListener(null);
         writeDiagnosticLog('[mqtt] shutdown', this.diagnosticsSnapshot());
@@ -486,10 +532,8 @@ export class MqttService {
             clearTimeout(this.messageQueueTimer);
             this.messageQueueTimer = null;
         }
-        this.messageQueue.length = 0;
-        this.messageQueueHead = 0;
-        this.ipcQueue.flush();
         for (const id of [...this.conns.keys()]) this.disconnect(id);
+        await this.drainIncoming();
         this.ipcQueue.shutdown();
     }
 }

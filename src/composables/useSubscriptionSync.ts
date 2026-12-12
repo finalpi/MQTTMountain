@@ -26,18 +26,19 @@ function effectiveFor(c: ConnectionConfig): SubscriptionConfig[] {
 
 async function runSync(c: ConnectionConfig, connected: boolean, generation: number): Promise<SyncResult> {
     const id = c.id;
+    if ((syncGenerations.get(id) ?? 0) !== generation) return { ok: false, errors: ['连接状态已变化'] };
     if (!connected) return { ok: true, errors: [] }; // 未连接时只保存本地期望状态
     const desired = effectiveFor(c);
-    const desiredMap: Record<string, 0 | 1 | 2> = {};
+    const desiredMap: Record<string, 0 | 1 | 2> = Object.create(null);
     for (const s of desired) desiredMap[s.topic] = s.qos;
-    const current = brokerSubs[id] ?? {};
+    const current = brokerSubs[id] ?? Object.create(null);
     const errors: string[] = [];
 
     // 1) 取消不再需要的
     for (const t of Object.keys(current)) {
         if (!(t in desiredMap)) {
             const result = await window.api.mqttUnsubscribe({ connectionId: id, topic: t });
-            if (syncGenerations.get(id) !== generation) return { ok: false, errors: ['连接状态已变化'] };
+            if ((syncGenerations.get(id) ?? 0) !== generation) return { ok: false, errors: ['连接状态已变化'] };
             if (result.success) delete current[t];
             else errors.push(`取消订阅 ${t} 失败：${result.message || '未知错误'}`);
         }
@@ -48,7 +49,7 @@ async function runSync(c: ConnectionConfig, connected: boolean, generation: numb
         if (current[t] !== newQos) {
             if (current[t] !== undefined) {
                 const removed = await window.api.mqttUnsubscribe({ connectionId: id, topic: t });
-                if (syncGenerations.get(id) !== generation) return { ok: false, errors: ['连接状态已变化'] };
+                if ((syncGenerations.get(id) ?? 0) !== generation) return { ok: false, errors: ['连接状态已变化'] };
                 if (!removed.success) {
                     errors.push(`更新订阅 ${t} 失败：${removed.message || '取消旧 QoS 失败'}`);
                     continue;
@@ -56,7 +57,7 @@ async function runSync(c: ConnectionConfig, connected: boolean, generation: numb
                 delete current[t];
             }
             const r = await window.api.mqttSubscribe({ connectionId: id, topic: t, qos: newQos });
-            if (syncGenerations.get(id) !== generation) return { ok: false, errors: ['连接状态已变化'] };
+            if ((syncGenerations.get(id) ?? 0) !== generation) return { ok: false, errors: ['连接状态已变化'] };
             if (r.success) current[t] = newQos;
             else errors.push(`订阅 ${t} 失败：${r.message || '未知错误'}`);
         }

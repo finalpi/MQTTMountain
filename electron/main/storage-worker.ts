@@ -1,5 +1,10 @@
 import { parentPort, workerData } from 'node:worker_threads';
-import { initStorage, enqueueMessage, flushStorage, closeAllLogDbs, pauseStorageWrites, resumeStorageWrites, shutdownStorage, stopAcceptingStorageWrites, getPendingStorageEntryCount, getStorageDiagnostics, setStorageDiagnosticListener, flushDeferredHistoryFts } from './storage';
+import {
+    initStorage, enqueueMessage, flushStorage, closeAllLogDbs, pauseStorageWrites,
+    resumeStorageWrites, shutdownStorage, stopAcceptingStorageWrites, getPendingStorageEntryCount,
+    getStorageDiagnostics, setStorageDiagnosticListener, flushDeferredHistoryFts,
+    setManualIndexRunning, STORAGE_WORKER_MAX_IN_FLIGHT_BATCHES
+} from './storage';
 import type { BucketItem } from './history-bucket-codec';
 
 interface StorageWorkerRequest {
@@ -66,6 +71,8 @@ function pendingEntryCount(): number {
 
 function acknowledgeCommittedBatches(): boolean {
     if (pendingEntryCount() > 0) return false;
+    if (durableAckTimer) clearTimeout(durableAckTimer);
+    durableAckTimer = null;
     const committed = pendingDurableAcks.splice(0, pendingDurableAcks.length);
     for (const ack of committed) {
         reply(ack.id, true, { durable: true, entries: ack.entries });
@@ -79,6 +86,8 @@ function flushAndAcknowledge(): boolean {
 }
 
 function scheduleDurableAck(): void {
+    // 窗口满时主动提交，只有确认所有待写数据都已提交才回执，失败仍由定时器重试。
+    if (pendingDurableAcks.length >= STORAGE_WORKER_MAX_IN_FLIGHT_BATCHES && flushAndAcknowledge()) return;
     if (durableAckTimer || pendingDurableAcks.length === 0) return;
     durableAckTimer = setTimeout(() => {
         durableAckTimer = null;
@@ -114,6 +123,12 @@ parentPort?.on('message', (msg: StorageWorkerRequest) => {
             case 'flush':
                 if (!flushAndAcknowledge()) throw new Error('storage flush left pending entries');
                 reply(msg.id, true);
+                break;
+            case 'manualIndex':
+                void setManualIndexRunning(Boolean(msg.payload)).then(
+                    () => reply(msg.id, true),
+                    (error) => reply(msg.id, false, undefined, error)
+                );
                 break;
             case 'pause':
                 pauseStorageWrites('worker-rpc');

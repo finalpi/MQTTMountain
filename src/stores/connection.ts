@@ -104,7 +104,8 @@ export const useConnectionStore = defineStore('connection', () => {
 
     async function load(): Promise<void> {
         const r = await window.api.configRead();
-        if (r.success && r.data) {
+        if (!r.success) throw new Error(r.message || "读取连接配置失败");
+        if (r.data) {
             list.value = normalizeConnectionList(r.data.connections ?? []);
             const persistedSelectedId = r.data.selectedId;
             selectedId.value = persistedSelectedId && list.value.some((item) => item.id === persistedSelectedId)
@@ -115,14 +116,14 @@ export const useConnectionStore = defineStore('connection', () => {
         }
     }
 
-    async function persist(): Promise<void> {
+    async function persist(removeId?: string): Promise<void> {
         const saveRevision = revision;
         const plain = JSON.parse(JSON.stringify(list.value)) as ConnectionConfig[];
         const selectedSnapshot = selectedId.value;
         const operation = persistChain
             .catch(() => undefined)
             .then(async () => {
-                const r = await window.api.configWrite({ connections: plain, selectedId: selectedSnapshot });
+                const r = await window.api.configWrite({ connections: plain, selectedId: selectedSnapshot }, removeId);
                 if (!r.success) throw new Error(r.message || '配置写入失败');
             });
         persistChain = operation.catch(() => undefined);

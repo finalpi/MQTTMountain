@@ -150,6 +150,8 @@ export interface PluginDecodedMeta {
  * 所有字段都可选——只需声明式 senders 的插件完全不用写 runtime。
  */
 export interface PluginRuntime {
+    /** 批量收包只提取关联元数据和参数提示，完整内容在打开详情时解析。 */
+    decodeSummary?: (topic: string, payload: string, context: { time?: number }) => DecodedResult | null | Promise<DecodedResult | null>;
     /** 动态补充或覆盖 manifest 里的 senders，运行时计算 */
     senders?: SenderDefinition[] | (() => SenderDefinition[]);
     views?: PluginViewDefinition[] | (() => PluginViewDefinition[]);

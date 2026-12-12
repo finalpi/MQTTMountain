@@ -161,6 +161,7 @@ let storageFlushErrors = 0;
 let storageSlowFlushes = 0;
 let storageVerySlowFlushes = 0;
 let staleShardFinalizeTimer: NodeJS.Timeout | null = null;
+let manualIndexRunning = false;
 let staleShardCandidates: Array<{ san: string; key: string; path: string }> | null = null;
 let closedFtsBatchEntries = 10_000;
 let closedFtsDeferredForRealtime = 0;
@@ -202,7 +203,7 @@ const STORAGE_HARD_ENTRIES = 20_000;
 const STORAGE_WORKER_BATCH_MS = Math.max(50, Number(process.env.MQTTMOUNTAIN_STORAGE_BATCH_MS) || 500);
 const STORAGE_WORKER_BATCH_BYTES = 1024 * 1024;
 const STORAGE_WORKER_BATCH_ENTRIES = 2000;
-const STORAGE_WORKER_MAX_IN_FLIGHT_BATCHES = 4;
+export const STORAGE_WORKER_MAX_IN_FLIGHT_BATCHES = 4;
 const STORAGE_PRESSURE_HIGH_ENTRIES = 20_000;
 const STORAGE_PRESSURE_LOW_ENTRIES = 5_000;
 const STORAGE_PRESSURE_HIGH_BYTES = 32 * 1024 * 1024;
@@ -554,6 +555,9 @@ function waitForStorageWorkerDrain(timeoutMs = STORAGE_WORKER_RPC_TIMEOUT_MS): P
     flushStorageWorkerBatch();
     const targetSequence = activeStorageWorkerWatermark();
     if (storageWorkerCommittedSequence >= targetSequence) return Promise.resolve();
+    // 手动刷盘与退出不应等待低流量定时器。无请求号的通知仍由原批次的持久化确认推进水位。
+    if (storageWorkerFailure) return Promise.reject(storageWorkerFailure);
+    if (!postStorageWorker('flush')) return Promise.reject(storageWorkerUnavailableError());
     storageWorkerWatermarkWaits++;
     return new Promise((resolve, reject) => {
         const startedAt = Date.now();
@@ -800,12 +804,15 @@ function derivePendingFtsBatch(pack: LogDbPack, batchEntries: number): {
     selected: number;
     rows: Array<{ id: number; searchText: string }>;
     orphanIds: number[];
-    skipped: number;
+    skippedIds: number[];
 } {
+    // 坏行保留在持久化待处理表以维持未完成标记，仅在这次连接期间隔离，避免挡住同分片后续记录。
+    pack.db.exec('CREATE TEMP TABLE IF NOT EXISTS temp_fts_skipped (id INTEGER PRIMARY KEY)');
     const pending = pack.db.prepare(`
         SELECT p.id, m.bucket_ts, m.topic, m.msg_index, m.payload_offset, m.payload_len
         FROM history_fts_pending p
         LEFT JOIN history_messages m ON m.id = p.id
+        WHERE p.id NOT IN (SELECT id FROM temp_fts_skipped)
         ORDER BY p.id ASC
         LIMIT ?
     `).all(batchEntries) as PendingFtsIndexRow[];
@@ -826,34 +833,34 @@ function derivePendingFtsBatch(pack: LogDbPack, batchEntries: number): {
     }
 
     const rows: Array<{ id: number; searchText: string }> = [];
-    let skipped = 0;
+    const skippedIds: number[] = [];
     for (const group of groups.values()) {
         try {
             const bucket = pack.getStmt.get(group.bucketTs, group.topic) as ExistingBucketRow | undefined;
             if (!bucket || !Buffer.isBuffer(bucket.blob)) {
-                skipped += group.rows.length;
+                for (const row of group.rows) skippedIds.push(row.id);
                 continue;
             }
             const raw = unpackBucketBlob(bucket.blob);
             if (!isPendingFtsBucketStructurallyValid(raw, bucket)) {
-                skipped += group.rows.length;
+                for (const row of group.rows) skippedIds.push(row.id);
                 continue;
             }
             for (const row of group.rows) {
                 const start = Number(row.payload_offset);
                 const length = Number(row.payload_len);
                 if (!Number.isSafeInteger(start) || !Number.isSafeInteger(length) || start < 4 || length < 0 || start + length > raw.length) {
-                    skipped++;
+                    skippedIds.push(row.id);
                     continue;
                 }
                 const payload = raw.subarray(start, start + length).toString('utf8');
                 rows.push({ id: row.id, searchText: normalizeSearchText(group.topic, payload) });
             }
         } catch {
-            skipped += group.rows.length;
+            for (const row of group.rows) skippedIds.push(row.id);
         }
     }
-    return { selected: pending.length, rows, orphanIds, skipped };
+    return { selected: pending.length, rows, orphanIds, skippedIds };
 }
 
 function flushDeferredFtsForPack(pack: LogDbPack, force: boolean, reason: string, batchEntries = DEFERRED_FTS_BATCH_ENTRIES): number {
@@ -870,17 +877,21 @@ function flushDeferredFtsForPack(pack: LogDbPack, force: boolean, reason: string
                 // durable bucket and history offsets, grouped so compressed blobs are
                 // inflated at most once per batch.
                 const derived = derivePendingFtsBatch(pack, batchEntries);
-                if (derived.skipped > 0) deferredFtsSkippedEntries += derived.skipped;
-                pack.db.pragma('temp_store = MEMORY');
+                const skipped = derived.skippedIds.length;
+                deferredFtsSkippedEntries += skipped;
                 pack.db.exec('CREATE TEMP TABLE IF NOT EXISTS temp_history_fts_batch (id INTEGER PRIMARY KEY, search_text TEXT NOT NULL)');
                 const insertTemp = pack.db.prepare('INSERT INTO temp_history_fts_batch(id, search_text) VALUES (?, ?)');
                 const deletePendingId = pack.db.prepare('DELETE FROM history_fts_pending WHERE id = ?');
                 const writeBatch = pack.db.transaction(() => {
                     pack.db.exec('DELETE FROM temp_history_fts_batch');
+                    if (skipped) {
+                        const isolate = pack.db.prepare('INSERT OR IGNORE INTO temp_fts_skipped(id) VALUES (?)');
+                        for (const id of derived.skippedIds) isolate.run(id);
+                    }
                     for (const row of derived.rows) insertTemp.run(row.id, row.searchText);
                     for (const id of derived.orphanIds) deletePendingId.run(id);
                     batchCount = derived.rows.length;
-                    processedCount = batchCount + derived.orphanIds.length;
+                    processedCount = batchCount + derived.orphanIds.length + skipped;
                     if (batchCount > 0) {
                         pack.db.prepare('DELETE FROM history_fts_pending WHERE id IN (SELECT id FROM temp_history_fts_batch)').run();
                         pack.db.exec(`
@@ -900,11 +911,11 @@ function flushDeferredFtsForPack(pack: LogDbPack, force: boolean, reason: string
                     setIndexMeta(pack.db, 'fts_index_complete', hasMore ? '0' : '1');
                 });
                 writeBatch();
-                if (derived.skipped > 0 && (deferredFtsSkippedEntries === derived.skipped || deferredFtsSkippedEntries % 1000 < derived.skipped)) {
+                if (skipped > 0 && (deferredFtsSkippedEntries === skipped || deferredFtsSkippedEntries % 1000 < skipped)) {
                     reportStorageDiagnostic('[storage] deferred fts payload recovery skipped', {
                         key: pack.key,
                         selected: derived.selected,
-                        skipped: derived.skipped,
+                        skipped,
                         totalSkipped: deferredFtsSkippedEntries
                     });
                 }
@@ -1080,6 +1091,7 @@ function findStaleShardCandidates(currentKey: string): Array<{ san: string; key:
 
 function runStaleShardFinalization(): void {
     staleShardFinalizeTimer = null;
+    if (manualIndexRunning) return;
     if (maintenancePauseDepth > 0) {
         closedFtsDeferredForRealtime++;
         scheduleStaleShardFinalization();
@@ -1116,9 +1128,19 @@ function runStaleShardFinalization(): void {
         scheduleStaleShardFinalization(50);
         return;
     }
-    const pack = getOrOpenLogDb(candidate.san, candidate.key);
+    let pack: LogDbPack;
+    try {
+        pack = getOrOpenLogDb(candidate.san, candidate.key);
+    } catch (error) {
+        // 单个损坏文件不应终止整个写入线程，下一次扫描仍可重试。
+        reportStorageDiagnostic('[storage] closed shard unavailable', { key: candidate.key }, error);
+        staleShardCandidates.shift();
+        if (staleShardCandidates.length) scheduleStaleShardFinalization();
+        return;
+    }
     const requestedBatchEntries = closedFtsBatchEntries;
     const cycleStartedAt = Date.now();
+    const skippedBefore = deferredFtsSkippedEntries;
     const indexed = pack.schemaVersion === HISTORY_INDEX_SCHEMA_VERSION
         ? flushDeferredFtsForPack(pack, false, 'closed-shard-catchup', requestedBatchEntries)
         : 0;
@@ -1146,16 +1168,19 @@ function runStaleShardFinalization(): void {
             slowCycles: closedFtsSlowCycles
         });
     }
-    if (finalized) {
+    const stalled = !finalized && indexed === 0 && skippedBefore === deferredFtsSkippedEntries;
+    if (finalized || stalled) {
+        // 不能解码的记录保留在 pending，避免误报完整。让出队首，下一次扫描或手动重建时再试。
+        if (stalled) reportStorageDiagnostic('[storage] closed FTS shard deferred without progress', { key: pack.key });
         try { pack.db.close(); } catch {}
         logDbCache.delete(pack.key);
         staleShardCandidates.shift();
     }
-    if (staleShardCandidates.length > 0 || !finalized) scheduleStaleShardFinalization();
+    if (staleShardCandidates.length > 0) scheduleStaleShardFinalization();
 }
 
 function scheduleStaleShardFinalization(delayMs = CLOSED_FTS_INTERVAL_MS): void {
-    if (staleShardFinalizeTimer) return;
+    if (manualIndexRunning || staleShardFinalizeTimer) return;
     staleShardFinalizeTimer = setTimeout(runStaleShardFinalization, delayMs);
     staleShardFinalizeTimer.unref();
 }
@@ -1307,6 +1332,20 @@ function getOrOpenLogDb(san: string, dk: string): LogDbPack {
 }
 
 // ---------------- lifecycle ----------------
+/** 手动重建只互斥后台补索引，仍接收并提交实时消息。 */
+export async function setManualIndexRunning(running: boolean): Promise<void> {
+    if (USE_STORAGE_WORKER) {
+        await callStorageWorker('manualIndex', running);
+        return;
+    }
+    manualIndexRunning = running;
+    staleShardCandidates = null;
+    if (staleShardFinalizeTimer) clearTimeout(staleShardFinalizeTimer);
+    staleShardFinalizeTimer = null;
+    if (running) closeOldLogDbs(Date.now());
+    else scheduleStaleShardFinalization();
+}
+
 export function pauseStorageWrites(reason = 'maintenance'): void {
     if (USE_STORAGE_WORKER && maintenancePauseDepth === 0) {
         flushStorageWorkerBatch();
@@ -2007,14 +2046,14 @@ export async function switchStorageLogRootAsync(logRoot: string): Promise<void> 
     reportStorageDiagnostic('[storage] log root switched', { from: current, to: nextRoot });
 }
 
-export function clearLogs(connectionId?: string | null): { deletedFiles: number } {
+export function clearLogs(connectionId?: string | null, removeDirectory = false): { deletedFiles: number } {
     return withStorageMaintenance(() => {
         let deleted = 0;
         if (connectionId) {
             const san = sanitizeConnectionId(connectionId);
             closeLogDbsForSan(san);
             const dir = path.join(LOG_ROOT, san);
-            if (isOwnedConnectionDirInRoot(LOG_ROOT, dir)) deleted = deleteOwnedConnectionHistory(dir, false);
+            if (isOwnedConnectionDirInRoot(LOG_ROOT, dir)) deleted = deleteOwnedConnectionHistory(dir, removeDirectory);
         } else {
             closeAllLogDbs();
             deleted = deleteAllOwnedHistory(LOG_ROOT, false).deletedFiles;
@@ -2023,28 +2062,8 @@ export function clearLogs(connectionId?: string | null): { deletedFiles: number 
     });
 }
 
-export function clearLogsWithoutConnections(connectionIds: string[]): { deletedFiles: number; deletedDirs: number } {
-    return withStorageMaintenance(() => {
-        const valid = new Set(connectionIds.filter(Boolean).map((id) => sanitizeConnectionId(id)));
-        let deletedDirs = 0;
-        let deletedFiles = 0;
-        if (!fs.existsSync(LOG_ROOT)) return { deletedFiles: 0, deletedDirs };
-        const dirs = fs.readdirSync(LOG_ROOT, { withFileTypes: true }).filter((d) => d.isDirectory());
-        for (const d of dirs) {
-            if (valid.has(d.name)) continue;
-            const dir = path.join(LOG_ROOT, d.name);
-            if (!isOwnedConnectionDirInRoot(LOG_ROOT, dir)) continue;
-            closeLogDbsForSan(d.name);
-            const existed = fs.existsSync(dir);
-            deletedFiles += deleteOwnedConnectionHistory(dir, true);
-            if (existed && !fs.existsSync(dir)) deletedDirs++;
-        }
-        return { deletedFiles, deletedDirs };
-    });
-}
-
-export async function clearLogsAsync(connectionId?: string | null): Promise<{ deletedFiles: number }> {
-    if (!USE_STORAGE_WORKER) return clearLogs(connectionId);
+export async function clearLogsAsync(connectionId?: string | null, removeDirectory = false): Promise<{ deletedFiles: number }> {
+    if (!USE_STORAGE_WORKER) return clearLogs(connectionId, removeDirectory);
     pauseStorageWrites('clear-logs');
     try {
         await closeAllLogDbsAsync();
@@ -2052,37 +2071,13 @@ export async function clearLogsAsync(connectionId?: string | null): Promise<{ de
         if (connectionId) {
             const san = sanitizeConnectionId(connectionId);
             const dir = path.join(LOG_ROOT, san);
-            if (isOwnedConnectionDirInRoot(LOG_ROOT, dir)) deleted = deleteOwnedConnectionHistory(dir, false);
+            if (isOwnedConnectionDirInRoot(LOG_ROOT, dir)) deleted = deleteOwnedConnectionHistory(dir, removeDirectory);
         } else {
             deleted = deleteAllOwnedHistory(LOG_ROOT, false).deletedFiles;
         }
         return { deletedFiles: deleted };
     } finally {
         resumeStorageWrites('clear-logs');
-    }
-}
-
-export async function clearLogsWithoutConnectionsAsync(connectionIds: string[]): Promise<{ deletedFiles: number; deletedDirs: number }> {
-    if (!USE_STORAGE_WORKER) return clearLogsWithoutConnections(connectionIds);
-    pauseStorageWrites('clear-stale-logs');
-    try {
-        await closeAllLogDbsAsync();
-        const valid = new Set(connectionIds.filter(Boolean).map((id) => sanitizeConnectionId(id)));
-        let deletedDirs = 0;
-        if (!fs.existsSync(LOG_ROOT)) return { deletedFiles: 0, deletedDirs };
-        const dirs = fs.readdirSync(LOG_ROOT, { withFileTypes: true }).filter((d) => d.isDirectory());
-        let deletedFiles = 0;
-        for (const d of dirs) {
-            if (valid.has(d.name)) continue;
-            const dir = path.join(LOG_ROOT, d.name);
-            if (!isOwnedConnectionDirInRoot(LOG_ROOT, dir)) continue;
-            const existed = fs.existsSync(dir);
-            deletedFiles += deleteOwnedConnectionHistory(dir, true);
-            if (existed && !fs.existsSync(dir)) deletedDirs++;
-        }
-        return { deletedFiles, deletedDirs };
-    } finally {
-        resumeStorageWrites('clear-stale-logs');
     }
 }
 

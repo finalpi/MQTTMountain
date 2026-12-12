@@ -28,18 +28,21 @@ jobs:
             - name: Install nested package dependencies
               shell: pwsh
               run: |
+                  $PSNativeCommandUseErrorActionPreference = $true
                   npm ci --prefix packages/mqttmountain-mcp
                   npm ci --prefix plugins/MQTTMountain-Shangyun-Plugin
 
             - name: Typecheck application and plugin
               shell: pwsh
               run: |
+                  $PSNativeCommandUseErrorActionPreference = $true
                   npm run typecheck
                   npm run typecheck --prefix plugins/MQTTMountain-Shangyun-Plugin
 
             - name: Build plugin and verify generated panel
               shell: pwsh
               run: |
+                  $PSNativeCommandUseErrorActionPreference = $true
                   npm test --prefix plugins/MQTTMountain-Shangyun-Plugin
                   npm run build --prefix plugins/MQTTMountain-Shangyun-Plugin
                   git -C plugins/MQTTMountain-Shangyun-Plugin diff --exit-code -- panel
@@ -50,6 +53,7 @@ jobs:
             - name: Run storage regressions
               shell: pwsh
               run: |
+                  $PSNativeCommandUseErrorActionPreference = $true
                   npm run test:history-fixtures
                   npm run test:storage-fts-scheduler
                   npm run test:storage-fts-cursor
@@ -60,6 +64,7 @@ jobs:
                   npm run test:log-dir-safety
                   npm run test:storage-corruption
                   npm run test:mqtt-service
+                  npm run test:mqtt-pipeline
                   npm run test:payload-codec
                   npm run test:history-export-regressions
                   npm run test:renderer-regressions
@@ -67,6 +72,7 @@ jobs:
             - name: Run performance invariants
               shell: pwsh
               run: |
+                  $PSNativeCommandUseErrorActionPreference = $true
                   npm run bench:main-storage
                   npm run bench:storage-batch
                   npm run bench:storage-diagnostics

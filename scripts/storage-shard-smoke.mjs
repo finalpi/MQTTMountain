@@ -39,10 +39,10 @@ function queryHistory(logRoot, opts) {
   });
 }
 
-function rebuildHistoryIndex(logRoot) {
+function rebuildHistoryIndex(logRoot, closedBefore) {
   const workerPath = path.resolve('dist-electron/main/history-index-worker.js');
   return new Promise((resolve, reject) => {
-    const worker = new Worker(workerPath, { workerData: { logRoot, req: {} } });
+    const worker = new Worker(workerPath, { workerData: { logRoot, req: {}, closedBefore } });
     const timer = setTimeout(() => {
       void worker.terminate();
       reject(new Error('history index rebuild timed out'));
@@ -255,6 +255,9 @@ async function run() {
     } finally {
       rolloverDb.close();
     }
+    const online = await rebuildHistoryIndex(logRoot, new Date(2026, 6, 14, 9, 30).getTime());
+    if (online.totalFiles !== 0) throw new Error('重建期间不应触碰活动及后续分片');
+    console.log('✓ 在线重建排除活动分片');
     const rebuild = await rebuildHistoryIndex(logRoot);
     if (Number(rebuild?.incompleteFiles) !== 0 || Number(rebuild?.indexedFiles) < 3) {
       throw new Error(`v6 history index rebuild failed: ${JSON.stringify(rebuild)}`);

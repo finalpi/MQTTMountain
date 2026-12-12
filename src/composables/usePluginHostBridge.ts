@@ -1,5 +1,6 @@
+import { watch } from 'vue';
 import { useConnectionStore } from '@/stores/connection';
-import { useMessageStore, type MsgRow } from '@/stores/messages';
+import { getDecodedUpdates, useMessageStore, type MsgRow } from '@/stores/messages';
 import { useParamMemory } from '@/composables/useParamMemory';
 import { recordRendererPerf } from '@/utils/rendererPerf';
 import { buildIncrementalSnapshot } from '@/utils/incrementalSnapshot';
@@ -9,6 +10,7 @@ interface PluginSnapshotOptions {
     publishLimit?: number;
     includeParamSuggestions?: boolean;
     afterMessageSeq?: number;
+    afterTimelineVersion?: number;
     messageEpoch?: number;
 }
 
@@ -23,6 +25,7 @@ declare global {
             getVersion: () => {
                 selectedConnectionId: string | null;
                 selectedConnectionState: string;
+                connectionEpoch: number;
                 timelineVersion: number;
                 publishHistoryVersion: number;
                 receiveCount: number;
@@ -33,8 +36,10 @@ declare global {
             getSnapshot: (options?: PluginSnapshotOptions) => {
                 selectedConnectionId: string | null;
                 selectedConnectionState: string;
+                connectionEpoch: number;
                 connections: Array<{ id: string; name: string; state: string }>;
                 messages: any[];
+                updatedMessages: MsgRow[];
                 publishHistory: any[];
                 paramSuggestions: Record<string, string[]>;
                 timelineVersion: number;
@@ -46,7 +51,7 @@ declare global {
                 oldestMessageSeq: number | null;
                 latestMessageSeq: number | null;
             };
-            publish: (p: { connectionId?: string; topic: string; payload: string; qos?: 0 | 1 | 2; retain?: boolean; recordHistory?: boolean }) => Promise<{
+            publish: (p: { connectionId?: string; connectionEpoch?: number; topic: string; payload: string; qos?: 0 | 1 | 2; retain?: boolean; recordHistory?: boolean }) => Promise<{
                 success: boolean;
                 message?: string;
                 time?: number;
@@ -61,6 +66,12 @@ export function installPluginHostBridge(): () => void {
     const conn = useConnectionStore();
     const msg = useMessageStore();
     const paramMem = useParamMemory();
+    let connectionEpoch = 0;
+    // 必须同步观察，避免同一轮中来回切换后旧操作误用新的会话。
+    const stopSession = watch([() => conn.selectedId, () => conn.selectedState], ([id]) => {
+        connectionEpoch++;
+        paramMem.setConnection(id, true);
+    }, { immediate: true, flush: 'sync' });
     const bridgeStats: PluginBridgeStats = { calls: 0, lastLogAt: 0 };
     let cachedParamSuggestionsVersion = -1;
     let cachedParamSuggestions: Record<string, string[]> = {};
@@ -125,6 +136,7 @@ export function installPluginHostBridge(): () => void {
             return {
                 selectedConnectionId,
                 selectedConnectionState: conn.selectedState,
+                connectionEpoch,
                 timelineVersion: bucket.timelineVersion,
                 publishHistoryVersion: bucket.publishHistoryVersion,
                 receiveCount: bucket.receiveCount,
@@ -150,12 +162,16 @@ export function installPluginHostBridge(): () => void {
             const snapshot = {
                 selectedConnectionId,
                 selectedConnectionState: conn.selectedState,
+                connectionEpoch,
                 connections: conn.list.map((item) => ({
                     id: item.id,
                     name: item.name,
                     state: conn.states[item.id]?.state ?? 'idle'
                 })),
                 messages: messages.rows,
+                updatedMessages: messages.mode === 'delta'
+                    ? getDecodedUpdates(bucket, messageLimit, options.afterTimelineVersion, options.afterMessageSeq)
+                    : [],
                 publishHistory: publishSnapshot(selectedConnectionId, bucket, publishLimit),
                 paramSuggestions: options.includeParamSuggestions === false ? {} : paramSuggestionsSnapshot(),
                 timelineVersion: bucket.timelineVersion,
@@ -175,6 +191,10 @@ export function installPluginHostBridge(): () => void {
             return snapshot;
         },
         async publish(p) {
+            if (p.connectionEpoch != null && (p.connectionEpoch !== connectionEpoch
+                || !p.connectionId || p.connectionId !== conn.selectedId || conn.selectedState !== 'connected')) {
+                return { success: false, message: '连接已变化，请重新选择目标' };
+            }
             const connectionId = p.connectionId || conn.selectedId || '';
             if (!connectionId) return { success: false, message: '未选择连接' };
             if (!p.topic?.trim()) return { success: false, message: '发布主题不能为空' };
@@ -232,6 +252,7 @@ export function installPluginHostBridge(): () => void {
     };
 
     return () => {
+        stopSession();
         delete window.__MM_PLUGIN_HOST_BRIDGE__;
     };
 }

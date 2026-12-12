@@ -8,6 +8,7 @@ import { useMessageStore } from '../src/stores/messages';
 import { matchesNormalizedConditions } from '../src/utils/conditionMatcher';
 import { consumeHydrationCredit, createHydrationCredits } from '../src/utils/hydrationCredits';
 import { buildIncrementalSnapshot } from '../src/utils/incrementalSnapshot';
+import { testHistorySafety } from './renderer-history-regressions';
 
 function testMqttFilterCoverage(): void {
     assert.equal(topicFilterCovers('a/+', 'a/#'), false);
@@ -212,4 +213,7 @@ testZipEntryCollisions();
 testMessageStoreClearAndHydration();
 testHydrationCredits();
 testIncrementalPluginSnapshot();
-console.log('renderer regressions: ok');
+testHistorySafety().then(() => console.log('renderer regressions: ok')).catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+});

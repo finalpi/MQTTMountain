@@ -13,6 +13,7 @@ import { exportMqttxJson, exportGroupedZip } from '@/utils/exporter';
 import { RingBuffer } from '@/utils/ringBuffer';
 import { matchesNormalizedConditions } from '@/utils/conditionMatcher';
 import { BoundedStringMemo, RowMemo } from '@/utils/boundedMemo';
+import { historyBoundary } from '@/utils/historyWindow';
 import { recordRendererPerf } from '@/utils/rendererPerf';
 import type { HistoryIndexStatus, HistoryKeywordCondition, HistoryMessage, HistoryQueryDone } from '@shared/types';
 
@@ -73,6 +74,7 @@ const selectedTopicHistoryRange = ref<SelectedTopicHistoryRangeKey>('15m');
 const selectedTopicHistoryRangeStartTime = ref<number | undefined>(undefined);
 const selectedTopicHistoryRangeEndTime = ref<number | undefined>(undefined);
 const selectedTopicHistoryOffset = ref(0);
+let selectedTopicBoundary = historyBoundary([]);
 const selectedTopicHistoryHasMore = ref(false);
 const selectedTopicHistoryLoading = ref(false);
 const selectedTopicHistoryLoadedOnce = ref(false);
@@ -349,11 +351,13 @@ const selectedTopicView = computed<TopicView | null>(() => {
 watchEffect(() => {
     const b = bucket.value;
     void b.topicsVersion;
-    if (b.selectedTopic && (b.topics.has(b.selectedTopic) || historyOverlayTopics.value.has(b.selectedTopic))) return;
-    if (topicList.value.length === 0) return;
+    if (b.selectedTopic && !hasActiveFilter.value && b.topics.has(b.selectedTopic)) return;
+    const visible = topicList.value;
+    if (b.selectedTopic && visible.some((item) => item.topic === b.selectedTopic)) return;
     const cid = conn.selectedId;
-    if (!cid) return;
-    msg.selectTopic(cid, topicList.value[0].topic);
+    const next = visible[0]?.topic ?? null;
+    if (!cid || next === b.selectedTopic) return;
+    msg.selectTopic(cid, next);
 });
 
 function messageRenderKey(row: MsgRow): number {
@@ -505,6 +509,7 @@ function resetSelectedTopicHistory(): void {
     selectedTopicHistoryRangeStartTime.value = undefined;
     selectedTopicHistoryRangeEndTime.value = undefined;
     selectedTopicHistoryOffset.value = 0;
+    selectedTopicBoundary = historyBoundary([]);
     selectedTopicHistoryHasMore.value = false;
     selectedTopicHistoryLoading.value = false;
     selectedTopicHistoryLoadedOnce.value = false;
@@ -526,12 +531,6 @@ function changeSelectedTopicHistoryRange(event: Event): void {
     selectedTopicHistoryRange.value = (event.target as HTMLSelectElement).value as SelectedTopicHistoryRangeKey;
     selectedTopicHistoryCache.clear();
     resetSelectedTopicHistory();
-}
-
-function initialSelectedTopicHistoryEndTime(): number | undefined {
-    const realtimeRows = realtimeSelectedTopicRows();
-    const oldest = realtimeRows.length ? realtimeRows[realtimeRows.length - 1]?.time : undefined;
-    return oldest != null ? oldest - 1 : undefined;
 }
 
 async function cancelActiveSelectedTopicHistoryStream(): Promise<void> {
@@ -639,8 +638,12 @@ async function loadMoreSelectedTopicHistory(): Promise<void> {
     void refreshSelectedTopicHistoryIndexStatus();
     const requestKey = selectedTopicHistoryRequestKey();
     const requestSeq = ++selectedTopicHistoryRequestSeq;
-    const initialEndTime = initialSelectedTopicHistoryEndTime();
-    ensureSelectedTopicHistoryRangeBounds(initialEndTime);
+    if (selectedTopicHistoryRangeEndTime.value == null) {
+        const current = !autoFollow.value && frozenSelectedMessages.value
+            ? frozenSelectedMessages.value : realtimeSelectedTopicRows();
+        selectedTopicBoundary = historyBoundary(current);
+        ensureSelectedTopicHistoryRangeBounds(selectedTopicBoundary.endTime);
+    }
     const endTime = selectedTopicHistoryRangeEndTime.value;
     const offset = selectedTopicHistoryOffset.value;
     console.info('[message-viewer] history page request', {
@@ -663,8 +666,9 @@ async function loadMoreSelectedTopicHistory(): Promise<void> {
             return;
         }
         selectedTopicHistoryHasMore.value = result.hasMore;
-        selectedTopicHistoryRows.value.push(...result.rows);
-        // 固定时间窗口内使用 offset，避免同一毫秒超过一页时被 time-1 游标跳过。
+        const additions = result.rows.filter(selectedTopicBoundary.keep);
+        selectedTopicHistoryRows.value.push(...additions);
+        // 以原始页的行数推进，抵扣的边界记录也占用查询偏移量。
         selectedTopicHistoryOffset.value += result.rows.length;
         selectedTopicHistoryLoadedOnce.value = true;
         continueAtEnd = !result.timedOut && result.rows.length > 0 && selectedTopicHistoryHasMore.value;
@@ -740,6 +744,7 @@ async function backfillGlobalHistoryWhenRealtimeEmpty(): Promise<void> {
     globalHistoryFallbackRows.value = rows.map((row) => ({
         topic: row.topic,
         payload: row.payload,
+        payloadBase64: row.payloadBase64,
         time: row.time,
         seq: historyOverlaySeq--,
         decoded: null
@@ -771,6 +776,7 @@ function clearAll(): void {
     if (!cid) return;
     if (!confirm('清空当前连接当前显示的 MQTT 消息？本地历史日志不会删除。')) return;
     msg.clearDisplay(cid);
+    unfreezeVisibleOrder();
     globalHistoryFallbackRows.value = [];
     globalHistoryFallbackSeq++;
     resetSelectedTopicHistory();
@@ -787,6 +793,7 @@ async function clearLocalLogs(): Promise<void> {
         return;
     }
     msg.clearDisplay(cid);
+    unfreezeVisibleOrder();
     globalHistoryFallbackRows.value = [];
     globalHistoryFallbackSeq++;
     resetSelectedTopicHistory();
@@ -816,7 +823,10 @@ function clearTopic(t: string): void {
     if (!cid) return;
     msg.clearTopic(cid, t);
     globalHistoryFallbackRows.value = globalHistoryFallbackRows.value.filter((row) => row.topic !== t);
-    if (bucket.value.selectedTopic === t) resetSelectedTopicHistory();
+    if (bucket.value.selectedTopic === t) {
+        resetSelectedTopicHistory();
+        frozenSelectedMessages.value = autoFollow.value ? null : [];
+    }
 }
 function deleteTopic(t: string): void {
     const cid = conn.selectedId;
@@ -825,7 +835,10 @@ function deleteTopic(t: string): void {
     const wasSelected = bucket.value.selectedTopic === t;
     msg.removeTopic(cid, t);
     globalHistoryFallbackRows.value = globalHistoryFallbackRows.value.filter((row) => row.topic !== t);
-    if (wasSelected) resetSelectedTopicHistory();
+    if (wasSelected) {
+        resetSelectedTopicHistory();
+        unfreezeSelectedMessageOrder();
+    }
 }
 async function toggleDisable(topic: string): Promise<void> {
     const cid = conn.selectedId;

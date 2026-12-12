@@ -19,6 +19,18 @@ const isOpen = computed(() => prefs.activeRight === 'sub');
 const selected = computed(() => conn.selected);
 const canOp = computed(() => conn.selectedState === 'connected');
 
+async function retrySubscriptions(): Promise<void> {
+    const c = selected.value;
+    if (!c || busy.value || !canOp.value) return;
+    busy.value = true;
+    try {
+        const result = await sync(c, true);
+        if (conn.states[c.id]?.state !== 'connected') return;
+        conn.setState(c.id, 'connected', result.ok ? undefined : result.errors.join('，'));
+        if (result.ok) toast.success('全部订阅已恢复');
+    } finally { busy.value = false; }
+}
+
 async function commitSubscriptionChange(
     c: NonNullable<typeof selected.value>,
     previous: SubscriptionConfig[],
@@ -36,7 +48,10 @@ async function commitSubscriptionChange(
 
     const connected = conn.states[c.id]?.state === 'connected';
     const result = await sync(c, connected);
-    if (result.ok) return true;
+    if (result.ok) {
+        if (connected && conn.states[c.id]?.state === 'connected') conn.setState(c.id, 'connected');
+        return true;
+    }
 
     c.subscriptions = previous;
     conn.touch();
@@ -171,6 +186,10 @@ const orderedSubs = computed<SubscriptionConfig[]>(() => {
                 <button class="btn btn-success" :disabled="!canOp || busy" @click="doSubscribe">订阅</button>
             </div>
 
+            <div v-if="selected && canOp && conn.states[selected.id]?.error" class="sub-warning" role="alert">
+                {{ conn.states[selected.id].error }}
+                <button class="btn btn-mini" :disabled="busy" @click="retrySubscriptions">重试订阅</button>
+            </div>
             <div class="list">
                 <div v-if="!selected || selected.subscriptions.length === 0" class="empty">暂无订阅</div>
                 <div
@@ -196,6 +215,7 @@ const orderedSubs = computed<SubscriptionConfig[]>(() => {
 </template>
 
 <style lang="scss" scoped>
+.sub-warning { padding: 8px; color: var(--text-1); overflow-wrap: anywhere; border-left: 3px solid #dc8725; }
 .panel-head.clickable {
     cursor: pointer;
     user-select: none;

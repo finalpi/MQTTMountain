@@ -1,3 +1,5 @@
+import { useSubscriptionSync } from './useSubscriptionSync';
+import { useToast } from './useToast';
 import { watch } from 'vue';
 import { useConnectionStore, type ConnState } from '@/stores/connection';
 import { useMessageStore, type MsgRow } from '@/stores/messages';
@@ -19,6 +21,18 @@ export function useMqttBridge() {
     const msg = useMessageStore();
     const plugins = usePluginStore();
     const paramMem = useParamMemory();
+    const subscriptions = useSubscriptionSync();
+    const toast = useToast();
+    let unsubLoss: (() => void) | undefined;
+    let skippedDisplay = 0;
+    let skippedDecodes = 0;
+    let lastOverflowReport = 0;
+    function reportOverflow(): void {
+        if (Date.now() - lastOverflowReport < 15_000) return;
+        lastOverflowReport = Date.now();
+        console.warn('[renderer-diagnostics] 实时处理积压', { skippedDisplay, skippedDecodes });
+        toast.warning('实时列表积压，累计跳过展示 ' + skippedDisplay + ' 条、解码 ' + skippedDecodes + ' 条，可查历史核对');
+    }
     let unsubMsg: (() => void) | null = null;
     let unsubState: (() => void) | null = null;
     let stopWatch: (() => void) | null = null;
@@ -27,7 +41,24 @@ export function useMqttBridge() {
     let stopPluginWatch: (() => void) | null = null;
 
     const pending: MqttMessage[] = [];
+    const releaseBatches: Array<() => void> = [];
+    let pendingBytes = 0;
+    function displayCost(row: MqttMessage): number {
+        return 128 + (row.topic.length + row.payload.length + (row.payloadBase64?.length ?? 0)) * 2;
+    }
+    function resumeDisplay(): void {
+        if (pending.length > 2000 || pendingBytes > 4 * 1024 * 1024) return;
+        for (const release of releaseBatches.splice(0)) release();
+    }
+    function resetDisplay(): void {
+        pending.length = 0;
+        pendingBytes = 0;
+        resumeDisplay();
+    }
     const decodePending: { connectionId: string; topic: string; row: MsgRow }[] = [];
+    const historyDecodes: typeof decodePending = [];
+    const sessionStarted = new Map<string, number>();
+    const restoring = new Map<string, symbol>();
     let rafId: number | null = null;
     let renderTimer: number | null = null;
     let flushing = false;
@@ -137,6 +168,8 @@ export function useMqttBridge() {
         }
         pending.length = 0;
         pending.push(...remaining);
+        pendingBytes = remaining.reduce((n, m) => n + displayCost(m), 0);
+        resumeDisplay();
         const rows = msg.ingest(connectionId, selected);
         enqueueDecodeRows(connectionId, rows);
     }
@@ -152,42 +185,59 @@ export function useMqttBridge() {
             // 再按快照出现次数差额补齐，避免 pending 与 recent 重复。
             drainPendingConnection(connectionId);
             const additions = msg.mergeRecentSnapshot(connectionId, recent.data.rows);
+            // 快照与实时混合后按实际可见顺序选择最近窗口，避免积压时保留最旧一段。
+            const timeline = msg.bucketFor(connectionId).timeline;
+            const queued = new Set(decodePending.map(item => item.row.seq));
+            historyDecodes.length = 0;
+            for (let i = Math.max(0, timeline.length - 5000); i < timeline.length; i++) {
+                const row = timeline.at(i);
+                if (!row || queued.has(row.seq) || !hasDecoderForTopic(row.topic)) continue;
+                if (!row.decoded || row.topic.endsWith('/osd') || row.topic.endsWith('/state')) {
+                    historyDecodes.push({ connectionId, topic: row.topic, row });
+                }
+            }
+            scheduleDecode();
             hydrationCredits.set(connectionId, createHydrationCredits(recent.data.throughTime, additions));
         } catch (error) {
             if (import.meta.env.DEV) console.warn('[hydrate recent]', error);
         }
     }
 
-    function rememberDecodedParams(decodedBatch: (DecodedResult | null)[]): void {
+    function rememberDecodedParams(decodedBatch: (DecodedResult | null)[], rows: MsgRow[]): void {
         for (let i = 0; i < decodedBatch.length; i++) {
-            const decoded = decodedBatch[i];
-            if (!decoded?.rememberParams) continue;
-            for (const [key, value] of Object.entries(decoded.rememberParams)) {
-                if (Array.isArray(value)) {
-                    for (let i = value.length - 1; i >= 0; i -= 1) {
-                        paramMem.remember(key, value[i]);
-                    }
-                } else if (value != null) {
-                    paramMem.remember(key, String(value));
-                }
-            }
+            const params = decodedBatch[i]?.rememberParams;
+            if (!params) continue;
+            const since = sessionStarted.get(conn.selectedId ?? '');
+            if (since && rows[i].time < since) continue;
+            for (const [key, value] of Object.entries(params)) paramMem.rememberLive(key, value, rows[i].time);
         }
     }
 
     function enqueueDecodeRows(connectionId: string, rows: MsgRow[]): void {
-        for (let i = 0; i < rows.length; i++) {
-            const row = rows[i];
+        for (const row of rows) {
             if (!hasDecoderForTopic(row.topic)) continue;
             decodePending.push({ connectionId, topic: row.topic, row });
         }
-        if (decodePending.length > DECODE_QUEUE_LIMIT) {
-            decodePending.splice(0, decodePending.length - DECODE_QUEUE_LIMIT);
+        // 回补时仅保留面板可见的最近窗口，实时过载优先留下回执。
+        const limit = DECODE_QUEUE_LIMIT;
+        if (decodePending.length > limit) {
+            const remove = decodePending.length - limit;
+            let count = 0;
+            let keep = 0;
+            for (const item of decodePending) {
+                if (count < remove && !item.topic.endsWith('_reply')) { count++; continue; }
+                decodePending[keep++] = item;
+            }
+            decodePending.length = keep;
+            if (count < remove) decodePending.splice(0, remove - count);
+            skippedDecodes += remove;
+            reportOverflow();
         }
         scheduleDecode();
     }
 
     function scheduleDecode(): void {
-        if (decoding || decodeTimer != null || decodePending.length === 0) return;
+        if (decoding || decodeTimer != null || (decodePending.length === 0 && historyDecodes.length === 0)) return;
         const busyRemaining = textInputBusyRemainingMs();
         decodeTimer = window.setTimeout(() => {
             decodeTimer = null;
@@ -198,7 +248,7 @@ export function useMqttBridge() {
     }
 
     async function runDecodeQueue(): Promise<void> {
-        if (decoding || decodePending.length === 0) return;
+        if (decoding || (decodePending.length === 0 && historyDecodes.length === 0)) return;
         if (isTextInputBusy()) {
             scheduleDecode();
             return;
@@ -206,27 +256,41 @@ export function useMqttBridge() {
         decoding = true;
         const generation = decodeGeneration;
         try {
-            while (decodePending.length > 0 && generation === decodeGeneration) {
+            while ((decodePending.length || historyDecodes.length) && generation === decodeGeneration) {
                 if (isTextInputBusy()) break;
                 const selectedConnection = conn.selectedId;
                 if (!selectedConnection) {
                     decodePending.length = 0;
+                    historyDecodes.length = 0;
                     return;
                 }
                 const decodeLimit = isTextInputFocused() ? DECODE_INPUT_BATCH_LIMIT : DECODE_BATCH_LIMIT;
-                const batch = decodePending
-                    .splice(0, decodeLimit)
+                const source = decodePending.length ? decodePending : historyDecodes;
+                let bytes = 0;
+                let take = 0;
+                // 限制单次跨进程复制的文本体积，大报文单条处理。
+                while (take < source.length && take < decodeLimit) {
+                    const length = source[take].row.payload.length * 2;
+                    if (take && bytes + length > 2 * 1024 * 1024) break;
+                    bytes += length;
+                    take++;
+                }
+                const session = sessionStarted.get(selectedConnection);
+                const batch = source
+                    .splice(0, take)
                     .filter((item) => item.connectionId === selectedConnection);
                 if (batch.length === 0) continue;
                 const decodeStartedAt = performance.now();
                 const result = await window.api.pluginDecodeBatch(
-                    batch.map((item) => ({ topic: item.topic, payload: item.row.payload }))
+                    batch.map((item) => ({ topic: item.topic, payload: item.row.payload, time: item.row.time }))
                 );
                 recordRendererPerf('mqtt.decode-batch', performance.now() - decodeStartedAt, batch.length);
-                if (generation !== decodeGeneration) return;
+                if (generation !== decodeGeneration || selectedConnection !== conn.selectedId) return;
                 if (!result.success || !result.data) continue;
                 const decodedBatch = batch.map((_, i) => result.data?.[i] ?? null);
-                rememberDecodedParams(decodedBatch);
+                if (session === sessionStarted.get(selectedConnection)) {
+                    rememberDecodedParams(decodedBatch, batch.map(item => item.row));
+                }
                 msg.applyDecodedRows(selectedConnection, batch.map((item) => item.row), decodedBatch);
                 await yieldToInput();
             }
@@ -234,7 +298,7 @@ export function useMqttBridge() {
             if (import.meta.env.DEV) console.warn('[plugin decode batch]', error);
         } finally {
             decoding = false;
-            if (decodePending.length > 0 && generation === decodeGeneration) scheduleDecode();
+            if (decodePending.length || historyDecodes.length) scheduleDecode();
         }
     }
 
@@ -253,6 +317,8 @@ export function useMqttBridge() {
             const byConn = new Map<string, MqttMessage[]>();
             const renderLimit = adaptiveRenderLimit();
             const batch = pending.splice(0, Math.min(pending.length, renderLimit));
+            for (const item of batch) pendingBytes -= displayCost(item);
+            resumeDisplay();
             flushedCount = batch.length;
             for (let i = 0; i < batch.length; i++) {
                 const item = batch[i];
@@ -322,18 +388,48 @@ export function useMqttBridge() {
                 const connIds = new Set(visibleBatch.map((item) => item.connectionId).filter(Boolean));
                 console.debug('[mqtt] batch:', [...connIds].join(','), visibleBatch.length, visibleBatch[0]?.topic);
             }
+            for (const item of visibleBatch) pendingBytes += displayCost(item);
             pending.push(...visibleBatch);
             if (pending.length > RENDER_PENDING_LIMIT) {
-                pending.splice(0, pending.length - RENDER_PENDING_LIMIT);
+                skippedDisplay += pending.length - RENDER_PENDING_LIMIT;
+                for (const item of pending.splice(0, pending.length - RENDER_PENDING_LIMIT)) pendingBytes -= displayCost(item);
+                reportOverflow();
             }
             schedule();
+            // 高水位暂缓确认，让主进程在有限窗口内合并展示数据。
+            if (pending.length > 5000 || pendingBytes > 8 * 1024 * 1024) {
+                return new Promise<void>(resolve => releaseBatches.push(resolve));
+            }
         });
 
+        unsubLoss = window.api.onMqttLoss?.(({ connectionId, dropped }) => {
+            const name = conn.list.find(c => c.id === connectionId)?.name || connectionId;
+            toast.error(name + ' 存储积压，当前会话累计有 ' + dropped + ' 条消息未保存');
+        });
         unsubState = window.api.onMqttState((p) => {
             if (import.meta.env.DEV) {
                 console.debug('[mqtt] state:', p.connectionId, p.state, p.message);
             }
+            const config = conn.list.find(c => c.id === p.connectionId);
+            if (!config) return;
+            sessionStarted.set(p.connectionId, p.state === 'connected' ? Date.now() : Number.MAX_SAFE_INTEGER);
             conn.setState(p.connectionId, p.state as ConnState, p.message);
+            restoring.delete(p.connectionId);
+            if (p.state !== 'connected') {
+                subscriptions.reset(p.connectionId);
+            } else if (p.reconnected) {
+                subscriptions.reset(p.connectionId);
+                const attempt = Symbol();
+                restoring.set(config.id, attempt);
+                void subscriptions.sync(config, true).then(result => {
+                    if (restoring.get(config.id) !== attempt) return;
+                    restoring.delete(config.id);
+                    if (conn.states[config.id]?.state !== 'connected' || result.ok) return;
+                    const warning = '重新连接成功，但部分订阅未恢复：' + result.errors.join('，');
+                    conn.setState(config.id, 'connected', warning);
+                    toast.error(config.name + ' ' + warning);
+                });
+            }
         });
 
         stopWatch = watch(
@@ -357,7 +453,8 @@ export function useMqttBridge() {
             ([cid, paused]) => {
                 activeHydrateToken++;
                 decodeGeneration++;
-                pending.length = 0;
+                resetDisplay();
+                historyDecodes.length = 0;
                 decodePending.length = 0;
                 for (const connectionId of hydrationCredits.keys()) {
                     if (connectionId !== cid) hydrationCredits.delete(connectionId);
@@ -373,6 +470,8 @@ export function useMqttBridge() {
     function stop(): void {
         unsubMsg?.();
         unsubMsg = null;
+        unsubLoss?.();
+        unsubLoss = undefined;
         unsubState?.();
         unsubState = null;
         stopWatch?.();
@@ -393,7 +492,10 @@ export function useMqttBridge() {
         rafId = null;
         renderTimer = null;
         decodeTimer = null;
-        pending.length = 0;
+        resetDisplay();
+        historyDecodes.length = 0;
+        sessionStarted.clear();
+        restoring.clear();
         decodePending.length = 0;
         hydrationCredits.clear();
     }

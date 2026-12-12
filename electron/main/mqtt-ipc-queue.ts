@@ -1,11 +1,13 @@
 import type { BrowserWindow } from 'electron';
 import type { MqttMessage } from '../../shared/types';
 
-interface QueuePriority {
-    connectionId: string;
-    topic: string | null;
+function cost(item: MqttMessage): number {
+    return 128 + 2 * (item.topic.length + item.payload.length + (item.payloadBase64?.length ?? 0));
 }
 
+const QUEUE_BYTES = 24 * 1024 * 1024;
+const BATCH_BYTES = 1024 * 1024;
+const MAX_IN_FLIGHT = 3;
 const IPC_FLUSH_MS = 33;
 const IPC_BATCH_HARD = 800;
 const IPC_QUEUE_HARD = 16000;
@@ -13,6 +15,11 @@ const IPC_BACKLOG_FLUSH_MS = 0;
 
 export class MqttIpcQueue {
     private queue: MqttMessage[] = [];
+    private bytes = 0;
+    private nextBatch = 0;
+    private inFlight = new Map<number, number>();
+    private skipped = 0;
+    private lastReport = 0;
     private timer: NodeJS.Timeout | null = null;
     private activeConnectionId: string | null = null;
     private pausedConnections = new Set<string>();
@@ -23,10 +30,10 @@ export class MqttIpcQueue {
     enqueue(msg: MqttMessage): void {
         if (!this.shouldSend(msg.connectionId)) return;
         this.queue.push(msg);
-        if (this.queue.length > IPC_QUEUE_HARD) {
-            this.trimQueue(this.priorityFor(msg.connectionId));
-        }
-        if (this.queue.length >= IPC_BATCH_HARD) this.flush();
+        this.bytes += cost(msg);
+        if (this.queue.length > IPC_QUEUE_HARD || this.bytes > QUEUE_BYTES) this.trimQueue();
+        if (this.inFlight.size >= MAX_IN_FLIGHT) return;
+        if (this.queue.length >= IPC_BATCH_HARD || this.bytes >= BATCH_BYTES) this.flush();
         else this.scheduleFlush(IPC_FLUSH_MS);
     }
 
@@ -52,6 +59,21 @@ export class MqttIpcQueue {
         this.pausedConnections.delete(connectionId);
         this.priorityTopics.delete(connectionId);
         this.queue = this.queue.filter((item) => item.connectionId !== connectionId);
+        this.recount();
+    }
+
+    resetConsumer(): void {
+        this.inFlight.clear();
+        this.setActiveConnection(null);
+    }
+
+    acknowledge(id: number): void {
+        if (this.inFlight.delete(id)) this.scheduleFlush(0);
+    }
+
+    stats() {
+        return { queuedBytes: this.bytes, inFlight: this.inFlight.size,
+            inFlightBytes: [...this.inFlight.values()].reduce((n, v) => n + v, 0), skippedDisplay: this.skipped };
     }
 
     size(): number {
@@ -63,20 +85,30 @@ export class MqttIpcQueue {
             clearTimeout(this.timer);
             this.timer = null;
         }
-        if (this.queue.length === 0) return;
-        this.trimInactiveQueuedMessages();
-        if (this.queue.length === 0) return;
-
+        if (!this.queue.length || this.inFlight.size >= MAX_IN_FLIGHT) return;
         const win = this.getWin();
         if (!win || win.isDestroyed()) {
-            this.queue.length = 0;
+            this.resetConsumer();
             return;
         }
 
-        const batch = this.queue.splice(0, Math.min(this.queue.length, IPC_BATCH_HARD));
+        let bytes = 0;
+        let count = 0;
+        while (count < this.queue.length && count < IPC_BATCH_HARD) {
+            const next = cost(this.queue[count]);
+            if (count && bytes + next > BATCH_BYTES) break;
+            bytes += next;
+            count++;
+        }
+        const batch = this.queue.splice(0, count);
+        this.bytes -= bytes;
+        const id = ++this.nextBatch;
+        this.inFlight.set(id, bytes);
         try {
-            win.webContents.send('mqtt:messages', batch);
+            win.webContents.send('mqtt:messages', batch, id);
         } catch (e) {
+            this.inFlight.delete(id);
+            this.skipped += batch.length;
             console.error('[mqtt] send batch:', e);
         }
 
@@ -89,7 +121,7 @@ export class MqttIpcQueue {
             clearTimeout(this.timer);
             this.timer = null;
         }
-        this.queue.length = 0;
+        this.resetConsumer();
         this.pausedConnections.clear();
         this.priorityTopics.clear();
         this.activeConnectionId = null;
@@ -101,52 +133,40 @@ export class MqttIpcQueue {
             && !this.pausedConnections.has(connectionId);
     }
 
-    private priorityFor(connectionId: string): QueuePriority | null {
-        if (!connectionId) return null;
-        if (!this.priorityTopics.has(connectionId)) return null;
-        return { connectionId, topic: this.priorityTopics.get(connectionId) ?? null };
+    private recount(): void {
+        this.bytes = this.queue.reduce((n, msg) => n + cost(msg), 0);
     }
 
     private trimInactiveQueuedMessages(): void {
-        this.queue = this.activeConnectionId
-            ? this.queue.filter((item) => this.shouldSend(item.connectionId))
-            : [];
+        this.queue = this.queue.filter(item => this.shouldSend(item.connectionId));
+        this.recount();
     }
 
-    private trimQueue(priority: QueuePriority | null): void {
-        const excess = this.queue.length - IPC_QUEUE_HARD;
-        if (excess <= 0) return;
-        const mark = new Uint8Array(this.queue.length);
-        let removed = 0;
-        if (priority) {
-            for (let i = 0; i < this.queue.length && removed < excess; i++) {
+    private trimQueue(): void {
+        // 只淘汰展示副本，优先保留回执和正在查看的主题，分段释放避免逐条扫描。
+        const removed = new Uint8Array(this.queue.length);
+        let dropped = 0;
+        for (let tier = 0; tier <= 2; tier++) {
+            for (let i = 0; i < this.queue.length; i++) {
+                if (this.queue.length - dropped <= IPC_QUEUE_HARD * 0.85 && this.bytes <= QUEUE_BYTES * 0.85) break;
                 const item = this.queue[i];
-                const matchesPriority = item.connectionId === priority.connectionId
-                    && (priority.topic == null || item.topic === priority.topic);
-                if (!matchesPriority) {
-                    mark[i] = 1;
-                    removed++;
-                }
+                const rank = item.topic.endsWith('_reply') ? 2 : item.topic === this.priorityTopics.get(item.connectionId) ? 1 : 0;
+                if (rank !== tier) continue;
+                removed[i] = 1;
+                dropped++;
+                this.bytes -= cost(item);
             }
         }
-        if (removed < excess) {
-            for (let i = 0; i < this.queue.length && removed < excess; i++) {
-                if (!mark[i]) {
-                    mark[i] = 1;
-                    removed++;
-                }
-            }
+        this.queue = this.queue.filter((_, i) => !removed[i]);
+        this.skipped += dropped;
+        if (Date.now() - this.lastReport > 10000) {
+            this.lastReport = Date.now();
+            console.warn('[mqtt] 展示队列积压，累计跳过', this.skipped);
         }
-        const kept = new Array<MqttMessage>(this.queue.length - removed);
-        let k = 0;
-        for (let i = 0; i < this.queue.length; i++) if (!mark[i]) kept[k++] = this.queue[i];
-        this.queue = kept;
-        const priorityLabel = priority ? `${priority.connectionId}:${priority.topic}` : 'none';
-        console.warn(`[mqtt] IPC 队列积压超限，已降采样丢弃 ${removed} 条（priority=${priorityLabel}）`);
     }
 
     private scheduleFlush(delayMs: number): void {
-        if (this.timer) return;
+        if (this.timer || !this.queue.length || this.inFlight.size >= MAX_IN_FLIGHT) return;
         this.timer = setTimeout(() => {
             this.timer = null;
             this.flush();

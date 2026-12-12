@@ -18,7 +18,7 @@ import type {
 import {
     readSettings,
     writeSettings,
-    readConnections,
+    readConnectionsStrict,
     writeConnections,
     getCurrentLogDir,
     getDefaultLogDir,
@@ -26,12 +26,12 @@ import {
 } from './settings';
 import {
     clearLogsAsync,
-    clearLogsWithoutConnectionsAsync,
     closeAllLogDbsAsync,
     pauseStorageWrites,
     resumeStorageWrites,
     switchStorageLogRootAsync
 } from './storage';
+import { sanitizeConnectionId } from './history-query-common';
 import { APP_START_TIME } from './constants';
 import { pluginManager } from './plugin-manager';
 import { appendPublishHistory, readPublishHistory } from './publish-history';
@@ -209,6 +209,9 @@ async function deleteLogDirData(sourceDir: string, targetDir: string, requestedS
 }
 
 export function initIpc(mqttService: MqttService): void {
+    ipcMain.on('mqtt:received', (event, id: number) => {
+        if (event.sender === win()?.webContents) mqttService.acknowledgeDisplay(id);
+    });
     // mqtt
     ipcMain.handle('mqtt:connect', (_e, p: ConnectPayload) => mqttService.connect(p));
     ipcMain.handle('mqtt:disconnect', (_e, id: string) => mqttService.disconnect(id));
@@ -340,21 +343,34 @@ export function initIpc(mqttService: MqttService): void {
     });
 
     // config
-    ipcMain.handle('config:read', () => ({ success: true, data: readConnections() }));
-    ipcMain.handle('config:write', async (_e, data: ConnectionsFile) => {
+    ipcMain.handle('config:read', () => {
+        try { return { success: true, data: readConnectionsStrict() }; }
+        catch (error) { return { success: false, message: (error as Error).message }; }
+    });
+    ipcMain.handle('config:write', async (_e, data: ConnectionsFile, removeId?: string) => {
         try {
-            const prev = readConnections();
+            const previous = readConnectionsStrict();
+            if (!Array.isArray(data?.connections) || data.connections.some(c => !c?.id?.trim())) {
+                throw new Error('连接列表无效');
+            }
+            if (removeId != null) {
+                const dir = sanitizeConnectionId(removeId);
+                const collides = (id: string) => sanitizeConnectionId(id).toLowerCase() === dir.toLowerCase();
+                if (!removeId.trim() || !dir || dir === '.' || dir === '..' || dir !== removeId
+                    || removeId.endsWith('.')
+                    || previous.connections.filter(c => collides(c.id)).length !== 1
+                    || data.connections.some(c => collides(c.id))) throw new Error('连接编号不存在或历史目录冲突，已停止删除');
+                await mqttService.drainIncoming();
+                return await scheduleHeavyJob({ kind: 'exclusive', label: 'remove-connection', priority: 35 }, async () => {
+                    const current = readConnectionsStrict();
+                    if (JSON.stringify(current) !== JSON.stringify(previous)) throw new Error('连接配置已变化，请刷新后重试');
+                    writeConnections(data);
+                    try { return { success: true, data: await clearLogsAsync(removeId, true) }; }
+                    catch (error) { writeConnections(previous); throw error; }
+                }).promise;
+            }
             writeConnections(data);
-            const prevIds = new Set((prev.connections ?? []).map((c) => c.id));
-            const nextIds = new Set((data.connections ?? []).map((c) => c.id));
-            const hasRemovedConnection = [...prevIds].some((id) => !nextIds.has(id));
-            const cleanup = hasRemovedConnection
-                ? await scheduleHeavyJob(
-                    { kind: 'exclusive', label: 'clear-stale-logs', priority: 35 },
-                    () => clearLogsWithoutConnectionsAsync((data.connections ?? []).map((c) => c.id))
-                ).promise
-                : { deletedFiles: 0, deletedDirs: 0 };
-            return { success: true, data: cleanup };
+            return { success: true };
         } catch (e) {
             return { success: false, message: (e as Error).message };
         }
@@ -534,7 +550,7 @@ export function initIpc(mqttService: MqttService): void {
         try { return { success: true, data: await pluginManager.decode(p.topic, p.payload) }; }
         catch (e) { return { success: false, message: (e as Error).message }; }
     });
-    ipcMain.handle('plugin:decodeBatch', async (_e, items: { topic: string; payload: string }[]) => {
+    ipcMain.handle('plugin:decodeBatch', async (_e, items: { topic: string; payload: string; time?: number }[]) => {
         try { return { success: true, data: await pluginManager.decodeBatch(items) }; }
         catch (e) { return { success: false, message: (e as Error).message }; }
     });

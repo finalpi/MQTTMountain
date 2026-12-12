@@ -2,7 +2,6 @@ import { app, BrowserWindow, session } from 'electron';
 import path from 'node:path';
 import { initIpc } from './ipc';
 import {
-    clearLogsWithoutConnectionsAsync,
     initStorage,
     purgeNonCurrentHistoryIndexDbsAsync,
     shutdownStorageAsync,
@@ -11,7 +10,7 @@ import {
     stopAcceptingStorageWrites,
     stopAutoDeleteWorkers
 } from './storage';
-import { initSettings, getCurrentLogDir, readConnectionsStrict } from './settings';
+import { initSettings, getCurrentLogDir } from './settings';
 import { MqttService } from './mqtt-service';
 import { writeDiagnosticLog } from './diagnostics';
 import { startAutoDeleteScheduler, stopAutoDeleteScheduler } from './auto-delete-scheduler';
@@ -115,24 +114,21 @@ async function runStartupMaintenanceBeforeConnections(): Promise<void> {
     } catch (error) {
         console.error('[main] pre-window old history purge failed:', error);
     }
-    try {
-        const result = await clearLogsWithoutConnectionsAsync(readConnectionsStrict().connections.map((c) => c.id));
-        writeDiagnosticLog('[main] pre-connection stale log cleanup complete', result);
-    } catch (error) {
-        writeDiagnosticLog('[main] pre-connection stale log cleanup failed', error);
-        console.error('[main] pre-window stale log cleanup failed:', error);
-    }
+    // 连接配置可能丢失或尚未恢复，仅明确删除连接时清理对应的历史。
 }
 
 function shutdownForQuit(): Promise<void> {
     writeDiagnosticLog('[main] shutdown start');
     isQuitting = true;
-    stopAcceptingStorageWrites();
     if (quitShutdownPromise) return quitShutdownPromise;
     quitShutdownPromise = (async () => {
         stopAutoDeleteScheduler();
+        const drain = mqttService?.shutdown() ?? Promise.resolve();
         await stopAutoDeleteWorkers();
-        mqttService?.shutdown();
+        await withTimeout(drain, STORAGE_SHUTDOWN_TIMEOUT_MS, 'mqtt drain').catch((error) => {
+            writeDiagnosticLog('[main] 入站队列未完全写入', error);
+        });
+        stopAcceptingStorageWrites();
         setStorageDiskPressureListener(null);
         await withTimeout(shutdownStorageAsync(), STORAGE_SHUTDOWN_TIMEOUT_MS, 'storage shutdown').catch((error) => {
             console.warn('[main] storage shutdown did not finish cleanly:', error);
@@ -211,7 +207,12 @@ async function createWindow() {
         writeDiagnosticLog('[window] close', { isQuitting });
     });
 
+    win.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+        if (mainFrame && !inPlace) mqttService?.resetConsumer();
+    });
+    win.webContents.on('render-process-gone', () => mqttService?.resetConsumer());
     win.on('closed', () => {
+        mqttService?.resetConsumer();
         writeDiagnosticLog('[window] closed');
         win = null;
     });

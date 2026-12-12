@@ -1,13 +1,36 @@
+import { hydrationPayloadKey } from '@/utils/hydrationCredits';
 import { defineStore } from 'pinia';
 import { markRaw, reactive } from 'vue';
 import { RingBuffer } from '@/utils/ringBuffer';
 import { filterRowsAfterClear, isRowAfterClear } from '@/utils/messageVisibility';
 import { recordRendererPerf } from '@/utils/rendererPerf';
-import type { MqttMessage } from '@shared/types';
+import type { MqttMessage, PayloadMetadata } from '@shared/types';
 import type { DecodedResult } from '@shared/plugin';
 
+// 仅记录仍被行对象持有的解码版本，不额外保留载荷。
+const decodedVersions = new WeakMap<MsgRow, number>();
+const lastPatchVersion = new WeakMap<MsgBucket, number>();
+
+export function getDecodedUpdates(bucket: MsgBucket, limit: number, afterVersion?: number, throughSeq?: number): MsgRow[] {
+    if (afterVersion == null || throughSeq == null || (lastPatchVersion.get(bucket) ?? 0) <= afterVersion) return [];
+    const changed: MsgRow[] = [];
+    const start = Math.max(0, bucket.timeline.length - limit);
+    for (let i = bucket.timeline.length - 1; i >= start; i--) {
+        const row = bucket.timeline.at(i);
+        if (row && row.seq <= throughSeq && (decodedVersions.get(row) ?? 0) > afterVersion) changed.push(row);
+    }
+    return changed;
+}
+
+function payloadMetadata(item: PayloadMetadata): PayloadMetadata {
+    return {
+        payloadSize: item.payloadSize, payloadEncoding: item.payloadEncoding,
+        payloadTruncated: item.payloadTruncated, payloadBase64: item.payloadBase64
+    };
+}
+
 /** 单条消息（渲染侧） */
-export interface MsgRow {
+export interface MsgRow extends PayloadMetadata {
     topic: string;
     payload: string;
     time: number;
@@ -141,9 +164,7 @@ export const useMessageStore = defineStore('messages', () => {
         const removed = [...b.retainedTopics].filter((topic) => !keepSet.has(topic));
         b.retainedTopics.clear();
         for (const topic of keep) b.retainedTopics.add(topic);
-        for (const topic of removed) {
-            if (topic !== b.selectedTopic) rebuildTopicFromTimeline(b, topic);
-        }
+        rebuildTopicsFromTimeline(b, removed);
     }
 
     function removeTopicMetadata(b: MsgBucket, topic: string): void {
@@ -180,17 +201,25 @@ export const useMessageStore = defineStore('messages', () => {
         view?.buf.shiftIf(row);
     }
 
-    function rebuildTopicFromTimeline(b: MsgBucket, topic: string): void {
-        const v = b.topics.get(topic);
-        if (!v) return;
-        const rows: MsgRow[] = [];
+    function rebuildTopicsFromTimeline(b: MsgBucket, topics: string[]): void {
+        // 多个主题同时退出保护时只倒扫一次。按时间线中的对象重建，保留同毫秒的合法重复消息。
+        const pending = new Map<string, MsgRow[]>();
+        for (const topic of topics) {
+            if (topic !== b.selectedTopic && b.topics.has(topic)) pending.set(topic, []);
+        }
+        if (!pending.size) return;
+        let remaining = pending.size;
         b.timeline.forEachReverse((row) => {
-            if (row.topic !== topic) return;
+            const rows = pending.get(row.topic);
+            if (!rows || rows.length === maxPerTopic) return;
             rows.push(row);
-            if (rows.length >= maxPerTopic) return false;
+            if (rows.length === maxPerTopic && --remaining === 0) return false;
         });
-        v.buf.clear();
-        for (let i = rows.length - 1; i >= 0; i--) v.buf.push(rows[i]);
+        for (const [topic, rows] of pending) {
+            const view = b.topics.get(topic)!;
+            view.buf.clear();
+            for (let i = rows.length - 1; i >= 0; i--) view.buf.push(rows[i]);
+        }
     }
 
     function pushTimelineRow(b: MsgBucket, row: MsgRow): void {
@@ -228,6 +257,7 @@ export const useMessageStore = defineStore('messages', () => {
             const m = batch[i];
             if (!isRowAfterClear(m, displayClearedAt, b.topicClearTimes.get(m.topic) ?? 0)) continue;
             const row: MsgRow = {
+                ...payloadMetadata(m),
                 topic: m.topic,
                 payload: m.payload,
                 time: m.time,
@@ -280,9 +310,11 @@ export const useMessageStore = defineStore('messages', () => {
             // plugin's full tree/replyBlocks on every buffered row retained gigabytes of
             // renderer heap; reply correlation only needs the small meta object.
             rows[i].decoded = { meta: decoded.meta };
+            decodedVersions.set(rows[i], b.timelineVersion + 1);
             changed = true;
         }
         if (!changed) return;
+        lastPatchVersion.set(b, b.timelineVersion + 1);
         // MsgRow 存在 markRaw 的环形缓冲中，必须显式触发依赖它的回执/详情计算。
         b.timelineVersion++;
     }
@@ -352,7 +384,7 @@ export const useMessageStore = defineStore('messages', () => {
         const previous = b.selectedTopic;
         b.selectedTopic = topic;
         if (previous && previous !== topic && !b.retainedTopics.has(previous)) {
-            rebuildTopicFromTimeline(b, previous);
+            rebuildTopicsFromTimeline(b, [previous]);
             b.topicsVersion++;
         }
     }
@@ -377,9 +409,7 @@ export const useMessageStore = defineStore('messages', () => {
         const removed = [...b.retainedTopics].filter((topic) => !next.has(topic));
         b.retainedTopics.clear();
         for (const topic of next) b.retainedTopics.add(topic);
-        for (const topic of removed) {
-            if (topic !== b.selectedTopic) rebuildTopicFromTimeline(b, topic);
-        }
+        rebuildTopicsFromTimeline(b, removed);
         if (removed.length > 0) b.topicsVersion++;
     }
 
@@ -455,27 +485,29 @@ export const useMessageStore = defineStore('messages', () => {
 
     type OccurrenceCounts = Map<number, Map<string, Map<string, number>>>;
 
-    function addOccurrence(counts: OccurrenceCounts, row: { topic: string; payload: string; time: number }): void {
+    function addOccurrence(counts: OccurrenceCounts, row: { topic: string; payload: string; time: number; payloadBase64?: string }): void {
         let byTopic = counts.get(row.time);
         if (!byTopic) counts.set(row.time, byTopic = new Map());
         let byPayload = byTopic.get(row.topic);
         if (!byPayload) byTopic.set(row.topic, byPayload = new Map());
-        byPayload.set(row.payload, (byPayload.get(row.payload) ?? 0) + 1);
+        const key = hydrationPayloadKey(row);
+        byPayload.set(key, (byPayload.get(key) ?? 0) + 1);
     }
 
-    function consumeOccurrence(counts: OccurrenceCounts, row: { topic: string; payload: string; time: number }): boolean {
+    function consumeOccurrence(counts: OccurrenceCounts, row: { topic: string; payload: string; time: number; payloadBase64?: string }): boolean {
         const byPayload = counts.get(row.time)?.get(row.topic);
-        const remaining = byPayload?.get(row.payload) ?? 0;
+        const key = hydrationPayloadKey(row);
+        const remaining = byPayload?.get(key) ?? 0;
         if (remaining <= 0) return false;
-        if (remaining === 1) byPayload!.delete(row.payload);
-        else byPayload!.set(row.payload, remaining - 1);
+        if (remaining === 1) byPayload!.delete(key);
+        else byPayload!.set(key, remaining - 1);
         return true;
     }
 
     /** 按出现次数差额合并 recent；合法重复报文仍分别保留。 */
     function mergeRecentSnapshot(
         connectionId: string,
-        rows: { topic: string; payload: string; time: number }[],
+        rows: ({ topic: string; payload: string; time: number } & PayloadMetadata)[],
         decodedBatch?: (DecodedResult | null)[]
     ): MsgRow[] {
         const startedAt = performance.now();
@@ -501,6 +533,7 @@ export const useMessageStore = defineStore('messages', () => {
             const r = item.row;
             if (consumeOccurrence(remainingExisting, r)) continue;
             const row: MsgRow = {
+                ...payloadMetadata(r),
                 topic: r.topic,
                 payload: r.payload,
                 time: r.time,
